@@ -1,6 +1,7 @@
 /.metadata/
 logs/
 api.log
+/data/jobs/
 
 HELP.md
 target/
