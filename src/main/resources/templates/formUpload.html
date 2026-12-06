@@ -177,6 +177,7 @@
         <progress id="progressBar" value="0" max="100"></progress>
         <div id="percentageText">0%</div>
         <div id="progressDetails"></div>
+        <button type="button" id="resumeBtn" hidden th:text="#{ui.progress.resume}">Resume previous upload</button>
         <div id="secondPassContainer" hidden>
             <div id="secondPassLabel" th:text="#{ui.progress.secondPass}">Second pass</div>
             <progress id="secondPassBar" value="0" max="100"></progress>
@@ -200,7 +201,8 @@
         failed: /*[[#{ui.progress.failed}]]*/ 'Upload failed',
         selectFile: /*[[#{ui.error.selectFile}]]*/ 'Select an Excel file to continue.',
         uploadError: /*[[#{ui.error.upload}]]*/ 'Upload failed ({0}). Please try again.',
-        resumeLine: /*[[#{ui.error.resumeLine}]]*/ 'Resume from comment {0}.'
+        resumeLine: /*[[#{ui.error.resumeLine}]]*/ 'Resume from comment {0}.',
+        resume: /*[[#{ui.progress.resume}]]*/ 'Resume previous upload',
     };
 
     function formatMessage(template, ...values) {
@@ -220,6 +222,7 @@
     const secondPassContainer = document.getElementById('secondPassContainer');
     const secondPassBar = document.getElementById('secondPassBar');
     const secondPassDetails = document.getElementById('secondPassDetails');
+    const resumeBtn = document.getElementById('resumeBtn');
 
     function renderSecondPassProgress(data) {
         const total = data.secondPassTotal || 0;
@@ -260,11 +263,13 @@
                     statusText.textContent = uiMessages.interrupted;
                     errorDiv.textContent = `${data.error} ${formatMessage(uiMessages.resumeLine, data.nextLine)}`;
                     errorDiv.classList.add('show');
+                    resumeBtn.hidden = false;
                     return false;
                 }
                 if (data.status === 'COMPLETED') {
                     progressContainer.classList.add('completed');
                     statusText.textContent = uiMessages.completed;
+                    resumeBtn.hidden = true;
                     return false;
                 }
                 return true;
@@ -281,6 +286,92 @@
         }
     }
 
+    async function restorePreviousUpload() {
+        const savedUploadId = localStorage.getItem('xls2llm.uploadId');
+        if (!savedUploadId) return;
+        const response = await fetch(`/api/upload/${savedUploadId}/progress`);
+        if (!response.ok) {
+            localStorage.removeItem('xls2llm.uploadId');
+            return;
+        }
+        const progress = await response.json();
+        if (progress.status === 'COMPLETED') {
+            currentUploadId = savedUploadId;
+            progressContainer.classList.add('active', 'completed');
+            progressBar.value = progress.percentage;
+            percentageText.textContent = progress.percentage + '%';
+            progressDetails.textContent = formatMessage(uiMessages.saved, progress.current, progress.total);
+            statusText.textContent = uiMessages.completed;
+            return;
+        }
+        currentUploadId = savedUploadId;
+        progressContainer.classList.add('active');
+        progressBar.value = progress.percentage;
+        percentageText.textContent = progress.percentage + '%';
+        progressDetails.textContent = formatMessage(uiMessages.saved, progress.current, progress.total) +
+            (progress.lastCompletedLine ? `; ${formatMessage(uiMessages.lastLine, progress.lastCompletedLine)}` : '');
+        renderSecondPassProgress(progress);
+        if (progress.status === 'INTERRUPTED') {
+            progressContainer.classList.add('interrupted');
+            statusText.textContent = uiMessages.interrupted;
+            errorDiv.textContent = `${progress.error} ${formatMessage(uiMessages.resumeLine, progress.nextLine)}`;
+            errorDiv.classList.add('show');
+            resumeBtn.hidden = false;
+        } else {
+            statusText.textContent = uiMessages.processing;
+            pollInterval = setInterval(async () => {
+                if (!(await pollProgress(currentUploadId))) clearInterval(pollInterval);
+            }, 1000);
+        }
+    }
+
+    async function downloadCompletedResponse(response, uploadId) {
+        if (!response.ok) {
+            const body = await response.json().catch(() => ({}));
+            throw new Error(body.message || formatMessage(uiMessages.uploadError, response.status));
+        }
+        const blob = await response.blob();
+        const disposition = response.headers.get('content-disposition');
+        const match = disposition ? disposition.match(/filename="?([^\"]+)"?/) : null;
+        triggerDownload(blob, match ? match[1] : 'result.xlsx');
+        const statusResponse = await fetch(`/api/upload/${uploadId}/progress`);
+        const finalState = statusResponse.ok ? await statusResponse.json() : null;
+        if (finalState && finalState.status === 'COMPLETED') localStorage.removeItem('xls2llm.uploadId');
+    }
+
+    function triggerDownload(blob, fileName) {
+        const url = window.URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = fileName;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        window.setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+    }
+
+    resumeBtn.addEventListener('click', async () => {
+        if (currentUploadId === null) return;
+        resumeBtn.disabled = true;
+        progressContainer.classList.remove('interrupted', 'completed');
+        statusText.textContent = uiMessages.processing;
+        errorDiv.classList.remove('show');
+        pollInterval = setInterval(async () => {
+            if (!(await pollProgress(currentUploadId))) clearInterval(pollInterval);
+        }, 1000);
+        try {
+            const response = await fetch(`/api/upload/${currentUploadId}/resume`, { method: 'POST' });
+            clearInterval(pollInterval);
+            await downloadCompletedResponse(response, currentUploadId);
+        } catch (error) {
+            clearInterval(pollInterval);
+            errorDiv.textContent = error.message;
+            errorDiv.classList.add('show');
+        } finally {
+            resumeBtn.disabled = false;
+        }
+    });
+
     uploadForm.addEventListener('submit', async (e) => {
         e.preventDefault();
         console.log('Form submission started, preventing default behavior');
@@ -294,11 +385,13 @@
 
         const fileName = fileInput.files[0].name;
         currentUploadId = generateUploadId();
+        localStorage.setItem('xls2llm.uploadId', currentUploadId.toString());
         console.log('===== UPLOAD INIT ===== Generated uploadId:', currentUploadId, 'Type:', typeof currentUploadId);
 
         fileNameDisplay.textContent = fileName;
         progressContainer.classList.add('active');
         progressContainer.classList.remove('interrupted', 'completed');
+        resumeBtn.hidden = true;
         submitBtn.disabled = true;
         progressBar.value = 0;
         percentageText.textContent = '0%';
@@ -335,7 +428,6 @@
 
             if (response.ok) {
                 const blob = await response.blob();
-                const url = window.URL.createObjectURL(blob);
                 
                 const contentDisposition = response.headers.get('content-disposition');
                 const fileNameMatch = contentDisposition ? contentDisposition.match(/filename="?([^"]+)"?/) : null;
@@ -357,17 +449,12 @@
                     } else {
                         progressContainer.classList.add('completed');
                         statusText.textContent = uiMessages.completed;
+                        localStorage.removeItem('xls2llm.uploadId');
                     }
                 }
 
                 // Trigger download
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = downloadFileName;
-                document.body.appendChild(a);
-                a.click();
-                window.URL.revokeObjectURL(url);
-                document.body.removeChild(a);
+                triggerDownload(blob, downloadFileName);
                 console.log('Download triggered for:', downloadFileName);
 
                 // Re-enable submit button after delay, keep form data for next upload
@@ -401,6 +488,8 @@
             }
         }
     });
+
+    restorePreviousUpload().catch(error => console.warn('Could not restore previous upload:', error));
 </script>
 </body>
 </html>

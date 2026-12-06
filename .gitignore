@@ -1,6 +1,7 @@
 /.metadata/
 logs/
 api.log
+/data/jobs/
 
 HELP.md
 target/
@@ -38,6 +39,7 @@ build/
 
 ### VS Code ###
 .vscode/
+/.opencode/skills/
 
 ### Secrets & Environment ###
 application.properties

@@ -22,6 +22,17 @@ public class ProgressBar {
 		this.total = total;
 		LOG.info("ProgressBar created with total: " + total);
 	}
+
+	public static ProgressBar restore(int total, int current, int lastCompletedLine, int nextLine,
+			int secondPassCurrent, int secondPassTotal, String status, String error) {
+		ProgressBar progress = new ProgressBar(total);
+		progress.setCheckpoint(current, lastCompletedLine, nextLine);
+		progress.secondPassTotal = Math.max(0, secondPassTotal);
+		progress.secondPassCurrent = Math.clamp(secondPassCurrent, 0, progress.secondPassTotal);
+		progress.status = status == null ? "INTERRUPTED" : status;
+		progress.error = error;
+		return progress;
+	}
 	
 	public void setState(int state) {
 		if (state < 0) {
@@ -73,6 +84,16 @@ public class ProgressBar {
 	}
 
 	public void complete() { this.status = "COMPLETED"; }
+	public void resume() { this.status = "RUNNING"; this.error = null; }
+	public void restartFromBeginning(int firstLine) {
+		this.currState = 0;
+		this.lastCompletedLine = 0;
+		this.nextLine = firstLine;
+		this.secondPassCurrent = 0;
+		this.secondPassTotal = 0;
+		this.status = "RUNNING";
+		this.error = null;
+	}
 	public void interrupt(String error) {
 		this.error = error;
 		this.status = "INTERRUPTED";

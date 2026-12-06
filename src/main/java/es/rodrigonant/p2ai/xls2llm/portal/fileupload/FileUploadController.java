@@ -1,10 +1,5 @@
 package es.rodrigonant.p2ai.xls2llm.portal.fileupload;
 
-import com.openai.errors.OpenAIException;
-import com.openai.errors.OpenAIInvalidDataException;
-import com.openai.errors.OpenAIServiceException;
-import com.openai.errors.RateLimitException;
-import com.openai.errors.UnauthorizedException;
 import es.rodrigonant.p2ai.xls2llm.document.DocumentManager;
 import es.rodrigonant.p2ai.xls2llm.llmapi.LLMService;
 import es.rodrigonant.p2ai.xls2llm.model.Input2xls;
@@ -16,6 +11,8 @@ import es.rodrigonant.p2ai.xls2llm.model.classification.CommentRow;
 import es.rodrigonant.p2ai.xls2llm.model.classification.CategoryCol;
 import es.rodrigonant.p2ai.xls2llm.model.classification.ClassificationStatus;
 import es.rodrigonant.p2ai.xls2llm.service.ProgressTracker;
+import es.rodrigonant.p2ai.xls2llm.service.UploadBatchCheckpoint;
+import es.rodrigonant.p2ai.xls2llm.service.UploadProgressState;
 import es.rodrigonant.p2ai.xls2llm.validation.ClassificationValidator;
 import es.rodrigonant.p2ai.xls2llm.validation.ProjectProfile;
 import es.rodrigonant.p2ai.xls2llm.validation.ProjectProfileLoader;
@@ -36,7 +33,10 @@ import org.springframework.web.multipart.MultipartFile;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.*;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Enumeration;
@@ -86,32 +86,64 @@ public class FileUploadController {
                 ? profile.projectId() : profile.title());
         return "formUpload";
     }
+
+    @PostMapping("/api/upload/{uploadId}/resume")
+    public ResponseEntity<?> resumeUpload(@org.springframework.web.bind.annotation.PathVariable Long uploadId)
+            throws IOException {
+        return handleFileUpload(null, uploadId, null, null, null);
+    }
+
+    @GetMapping("/api/upload/{uploadId}/download")
+    public ResponseEntity<?> downloadSavedUpload(@org.springframework.web.bind.annotation.PathVariable Long uploadId)
+            throws IOException {
+        UploadProgressState state = progressTracker.getState(uploadId);
+        if (state == null || state.outputPath() == null || !new File(state.outputPath()).isFile()) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("message", "Saved spreadsheet not found."));
+        }
+        File result = new File(state.outputPath());
+        return ResponseEntity.ok()
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=" + result.getName())
+                .contentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
+                .contentLength(result.length())
+                .body(new InputStreamResource(new FileInputStream(result)));
+    }
     
     private static final int batchSize = 10;
     @org.springframework.beans.factory.annotation.Value("${xls2llm.classification.concurrency:4}")
     private int classificationConcurrency;
     
     @PostMapping("/upload")
-    public ResponseEntity<?> handleFileUpload(@RequestParam("file") MultipartFile file, @RequestParam(value = "uploadId", required = false) Long uploadId, @RequestParam(value = "startLine", required = false) Integer startLine, @RequestParam(value = "rowLimit", required = false) Integer rowLimit, Model model) throws IOException {
-    	// Save uploaded file to temp location
+    public ResponseEntity<?> handleFileUpload(@RequestParam(value = "file", required = false) MultipartFile file, @RequestParam(value = "uploadId", required = false) Long uploadId, @RequestParam(value = "startLine", required = false) Integer startLine, @RequestParam(value = "rowLimit", required = false) Integer rowLimit, Model model) throws IOException {
+	    boolean resuming = file == null;
     	boolean idWasNull = (uploadId == null);
-     if (uploadId == null) {
-    		uploadId = (long) (Math.random() * 100000000);
-     }
+      if (uploadId == null) {
+            uploadId = (long) (Math.random() * 100000000);
+      }
         Instant executionStartedAt = Instant.now();
-    	LOG.info("=== UPLOAD START === uploadId=" + uploadId + " (provided=" + !idWasNull + "), startLine=" + startLine + ", rowLimit=" + rowLimit);
-        File tempInput = File.createTempFile("input", ".xlsx");
-        file.transferTo(tempInput);
-        String inputPath = tempInput.getAbsolutePath();
-        String outputPath = tempInput.getParent() + File.separator + "output-" + tempInput.getName();
+        LOG.info("=== UPLOAD START === uploadId=" + uploadId + " (provided=" + !idWasNull + "), resume=" + resuming + ", startLine=" + startLine + ", rowLimit=" + rowLimit);
+        UploadSession session = prepareUpload(file, uploadId, startLine, rowLimit, resuming);
+        if (session.errorResponse() != null) return session.errorResponse();
+        String inputPath = session.inputPath();
+        String outputPath = session.outputPath();
+        Integer effectiveStart = session.effectiveStart();
+        Integer effectiveLimit = session.effectiveLimit();
+        boolean restartWholeJob = session.restartWholeJob();
+        startLine = session.progressStartLine();
 
         // Process file (reuse logic from CommandLineRunnerV1)
         // If rowLimit is null or not positive, pass null to process all rows
-        Integer effectiveLimit = (rowLimit != null && rowLimit > 0) ? rowLimit : null;
-        Integer effectiveStart = (startLine != null && startLine > 0) ? startLine : null;
 //        Request2LLM req = dr.getDocument(inputPath, effectiveLimit);
         List<Request2LLM> reqs = dr.getDocument(inputPath, effectiveStart, effectiveLimit, batchSize);
-        ProgressBar progress = progressTracker.createProgress(uploadId, getRequestSize(reqs, null));
+        ProgressBar progress = resuming ? progressTracker.getProgress(uploadId)
+                : progressTracker.createJob(uploadId, getRequestSize(reqs, null), inputPath, outputPath,
+                        effectiveStart, effectiveLimit);
+        if (resuming) {
+            if (restartWholeJob) progress.restartFromBeginning(effectiveStart);
+            else progress.resume();
+            progressTracker.persist(uploadId);
+            if (restartWholeJob) progressTracker.consumeRestartRequired(uploadId);
+        }
+        int previouslyCompleted = resuming && !restartWholeJob ? progress.getCurrState() : 0;
         
         // rowOffset is 0-based index from start of data. When passed to Input2xls,
         // it will be converted to Excel row by adding CONTENT_INITIAL_LINE in setContentIntoXls.
@@ -121,21 +153,21 @@ public class FileUploadController {
         
         // for every 10 rows: call LLM and write output
 //        List<Question> qsts = req.question().split(batchSize);
-        List<CategorizationResponse> responses = new ArrayList<>();
-        int validatedRows = 0;
-        int successfulRows = 0;
-        int missingResultRows = 0;
-        int unexpectedResultIds = 0;
-        int duplicateResultIds = 0;
+        RestoredBatches restored = restoreCompletedBatches(reqs, resuming, restartWholeJob, uploadId);
+        Question allCommentsQuestion = restored.question();
+        Map<Long, CommentRow> allFirstPassComments = restored.comments();
+        Map<Long, ClassificationStatus> allValidationStatuses = restored.statuses();
+        Map<Long, String> allValidationReasons = restored.reasons();
+        int validatedRows = restored.validatedRows();
+        int successfulRows = restored.successfulRows();
+        int missingResultRows = restored.missingRows();
+        int unexpectedResultIds = restored.unexpectedIds();
+        int duplicateResultIds = restored.duplicateIds();
         int secondPassItems = 0;
         int secondPassCorrectedN = 0;
         int secondPassResolvedR = 0;
         boolean llmUnavailable = false;
         String interruptionError = null;
-        Question allCommentsQuestion = null;
-        Map<Long, CommentRow> allFirstPassComments = new LinkedHashMap<>();
-        Map<Long, ClassificationStatus> allValidationStatuses = new LinkedHashMap<>();
-        Map<Long, String> allValidationReasons = new LinkedHashMap<>();
         long promptDurationNanos = 0L;
         int promptCount = 0;
         ExecutorService initialPassExecutor = Executors.newFixedThreadPool(
@@ -157,6 +189,7 @@ public class FileUploadController {
         try {
         for (int requestIndex = 0; requestIndex < reqs.size(); requestIndex++) {
             Request2LLM req = reqs.get(requestIndex);
+            List<CategorizationResponse> responses;
             int completedBeforeBatch = currentRowOffset - rowOffset;
             if (!llmUnavailable) {
                 try {
@@ -176,42 +209,16 @@ public class FileUploadController {
             } else {
                 responses = List.of();
             }
-            ClassificationResponseReconciler.Result reconciliation = responseReconciler
-                    .reconcile(req.question(), responses);
+            BatchClassification batch = classifyBatch(req, responses, uploadId);
+            ClassificationResponseReconciler.Result reconciliation = batch.reconciliation();
+            Map<Long, CommentRow> firstPassComments = batch.comments();
+            Map<Long, ClassificationStatus> validationStatuses = batch.statuses();
+            Map<Long, String> validationReasons = batch.reasons();
+            Map<Long, List<ClassificationValidator.Issue>> validationIssues = batch.issues();
             unexpectedResultIds += reconciliation.unexpectedIds().size();
             duplicateResultIds += reconciliation.duplicateIds().size();
-            if (!reconciliation.missingIds().isEmpty() || !reconciliation.duplicateIds().isEmpty()
-                    || !reconciliation.unexpectedIds().isEmpty()) {
-                LOG.info("LLM response reconciliation for uploadId=" + uploadId + ": missing="
-                        + reconciliation.missingIds() + ", duplicate=" + reconciliation.duplicateIds()
-                        + ", unexpected=" + reconciliation.unexpectedIds());
-            }
-            Map<Long, CommentRow> firstPassComments = commentsById(reconciliation.responses());
-            Map<Long, ClassificationStatus> validationStatuses = new HashMap<>();
-            Map<Long, String> validationReasons = new HashMap<>();
-            validatedRows += req.question().getCommentIds().size();
-            for (Long commentId : req.question().getCommentIds()) {
-                CommentRow comment = firstPassComments.get(commentId);
-                if (comment == null) {
-                    validationStatuses.put(commentId, ClassificationStatus.INVALID);
-                    validationReasons.put(commentId, "The first pass returned no result for this comment.");
-                    continue;
-                }
-                ClassificationValidator.ValidationResult result = classificationValidator.validate(comment);
-                boolean duplicate = reconciliation.duplicateIds().contains(commentId);
-                ClassificationStatus status = result.hasHardErrors() || duplicate
-                        ? ClassificationStatus.INVALID
-                        : result.requiresReview() ? ClassificationStatus.REVIEW : ClassificationStatus.VALID;
-                String reason = result.hasHardErrors()
-                        ? ClassificationValidator.summarizeIssues(result.issues()) : "";
-                if (duplicate) reason = appendReason(reason, "Duplicate result for commentId=" + commentId);
-                if (result.requiresReview()) {
-                    reason = appendReason(reason,
-                            "Review: " + ClassificationValidator.summarizeIssues(result.reviewReasons()));
-                }
-                validationStatuses.put(commentId, status);
-                if (!reason.isBlank()) validationReasons.put(commentId, reason);
-            }
+            validatedRows += batch.validatedRows();
+            successfulRows += batch.successfulRows();
 
             if (allCommentsQuestion == null) {
                 allCommentsQuestion = new Question(req.question().getRowZeroUserQuestion());
@@ -224,37 +231,7 @@ public class FileUploadController {
             allValidationStatuses.putAll(validationStatuses);
             allValidationReasons.putAll(validationReasons);
 
-            Map<Long, List<ClassificationValidator.Issue>> validationIssues = new HashMap<>();
-            for (Long commentId : req.question().getCommentIds()) {
-                ClassificationStatus status = validationStatuses.getOrDefault(commentId,
-                        ClassificationStatus.INVALID);
-                CommentRow comment = firstPassComments.get(commentId);
-                if (status == ClassificationStatus.VALID) successfulRows++;
-                if (status == ClassificationStatus.INVALID && comment != null) {
-                    ClassificationValidator.ValidationResult result = classificationValidator.validate(comment);
-                    validationIssues.put(commentId, result.issues());
-                }
-                if (comment == null && status == ClassificationStatus.INVALID) {
-                    validationIssues.put(commentId, List.of(new ClassificationValidator.Issue(
-                            "", "No result after the single second pass", -1)));
-                }
-                if (comment != null) {
-                    for (CategoryCol category : comment.getCategories()) {
-                        if (category.getEvaluationType() != null) {
-                            String variable = classificationValidator.variableName(category.getEvaluationType());
-                            if (variable != null) category.setCode(
-                                    classificationValidator.serializeCode(variable, category.getCode()));
-                        }
-                    }
-                }
-                if (status == ClassificationStatus.INVALID || status == ClassificationStatus.REVIEW) {
-                    LOG.warn("Validation result uploadId=" + uploadId + ", commentId=" + commentId
-                            + ", status=" + status + ", reason=" + validationReasons.get(commentId));
-                }
-            }
-            Map<Long, CommentRow> completedComments = firstPassComments;
-            missingResultRows += (int) req.question().getCommentIds().stream()
-                    .filter(id -> !completedComments.containsKey(id)).count();
+            missingResultRows += batch.missingRows();
             List<CategorizationResponse> finalResponses = responseFromComments(firstPassComments);
             // Diagnostic logging: responses and processed counts
             int responsesCount = finalResponses.size();
@@ -303,22 +280,35 @@ public class FileUploadController {
             }
             LOG.info("Prepared Input2xls entries: " + sb.toString());
             // Use the original input file only for the first write; subsequent writes must use the last output
-            String sourcePath = (currentRowOffset == rowOffset && processed > 0) ? inputPath : outputPath;
+            String sourcePath = ((!resuming || restartWholeJob) && currentRowOffset == rowOffset && processed > 0)
+                    || (resuming && !new File(outputPath).exists()) ? inputPath : outputPath;
             try {
                 dr.writeDocument(sourcePath, outputPath, input);
             } catch (RuntimeException writeFailure) {
                 progress.interrupt("Falha ao salvar o lote iniciado na linha "
                         + (effectiveStart == null ? completedBeforeBatch + 1 : effectiveStart + completedBeforeBatch)
                         + ": " + writeFailure.getMessage());
+                progressTracker.persist(uploadId);
                 throw writeFailure;
             }
             // Advance the offset by the actual number of comment rows written (use input rows count)
             currentRowOffset += processed;
             int completedRows = currentRowOffset - rowOffset;
-            int checkpointRows = llmUnavailable ? completedBeforeBatch : completedRows;
+            int checkpointRows = previouslyCompleted + (llmUnavailable ? completedBeforeBatch : completedRows);
+            boolean advancesDurableCheckpoint = !llmUnavailable && checkpointRows > progress.getCurrState();
+            if (advancesDurableCheckpoint) {
+                int checkpointNumber = progressTracker.getState(uploadId).completedBatches() + 1;
+                progressTracker.writeBatchCheckpoint(uploadId, new UploadBatchCheckpoint(checkpointNumber,
+                        new ArrayList<>(req.question().getCommentIds()),
+                        new ArrayList<>(req.question().getNextLines()), firstPassComments,
+                        validationStatuses, validationReasons, reconciliation.unexpectedIds().size(),
+                        reconciliation.duplicateIds().size(), reconciliation.missingIds().size()));
+            }
             progress.setCheckpoint(checkpointRows,
-                    checkpointRows == 0 ? 0 : (effectiveStart == null ? checkpointRows : effectiveStart + checkpointRows - 1),
-                    effectiveStart == null ? checkpointRows + 1 : effectiveStart + checkpointRows);
+                    checkpointRows == 0 ? 0 : (startLine == null ? checkpointRows : startLine + checkpointRows - 1),
+                    startLine == null ? checkpointRows + 1 : startLine + checkpointRows);
+            if (advancesDurableCheckpoint) progressTracker.commitBatchCheckpoint(uploadId);
+            else progressTracker.persist(uploadId);
             LOG.info("Progress: " + (currentRowOffset - rowOffset) + ", Current row offset: " + currentRowOffset);
             if (llmUnavailable) break;
         }
@@ -328,45 +318,16 @@ public class FileUploadController {
             promptDurationNanos += initialPromptDurationNanos.get();
         }
 
-        // The second pass starts only after every first-pass batch has been processed.
-        if (!llmUnavailable && allCommentsQuestion != null && allValidationStatuses.values().stream()
-                .anyMatch(ClassificationStatus::requiresSecondPass)) {
-            SecondPassClassifier.Result secondPass = secondPassClassifier.run(allCommentsQuestion,
-                    allFirstPassComments, allValidationStatuses, allValidationReasons,
-                    progress::addSecondPassTotal, progress::completeSecondPassItems);
-            secondPassItems += secondPass.attempted();
-            secondPassCorrectedN += secondPass.correctedN();
-            secondPassResolvedR += secondPass.resolvedR();
+        SecondPassOutcome secondPass = runSecondPass(!llmUnavailable, allCommentsQuestion,
+                allFirstPassComments, allValidationStatuses, allValidationReasons,
+                uploadId, progress, rowOffset, inputPath, outputPath);
+        if (secondPass != null) {
+            secondPassItems = secondPass.attempted();
+            secondPassCorrectedN = secondPass.correctedN();
+            secondPassResolvedR = secondPass.resolvedR();
             promptCount += secondPass.promptCount();
             promptDurationNanos += secondPass.promptDurationNanos();
-
-            List<CategorizationResponse> finalResponses = responseFromComments(secondPass.finalComments());
-            Input2xls secondPassOutput = Input2xls.fromCategorizationResponseList(finalResponses, rowOffset);
-            for (Long commentId : allCommentsQuestion.getCommentIds()) {
-                ClassificationStatus status = secondPass.finalStatuses().get(commentId);
-                if (status != null) {
-                    int row = Math.toIntExact(commentId);
-                    secondPassOutput.markValidationStatus(row, classificationValidator.variableCount(), status,
-                            secondPass.finalReasons().get(commentId));
-                    if (status == ClassificationStatus.INVALID) {
-                        CommentRow comment = secondPass.finalComments().get(commentId);
-                        if (comment == null) {
-                            for (int column = 0; column < classificationValidator.variableCount(); column++) {
-                                secondPassOutput.markInvalid(row, column);
-                            }
-                        } else {
-                            ClassificationValidator.ValidationResult validation = classificationValidator.validate(comment);
-                            for (ClassificationValidator.Issue issue : validation.issues()) {
-                                if (issue.columnIndex() >= 0) secondPassOutput.markInvalid(row, issue.columnIndex());
-                            }
-                        }
-                    }
-                }
-            }
-            // Rebuild the finalized rows from the uploaded workbook so obsolete first-pass red styles are discarded.
-            dr.writeDocument(inputPath, outputPath, secondPassOutput);
-            successfulRows = (int) secondPass.finalStatuses().values().stream()
-                    .filter(status -> status == ClassificationStatus.VALID).count();
+            successfulRows = secondPass.successfulRows();
         }
 
         ProjectProfile profile = profileLoader.getProfile();
@@ -407,8 +368,11 @@ public class FileUploadController {
             int nextLine = progress.getNextLine();
             progress.interrupt("Falha ao processar o lote iniciado na linha " + nextLine + ": "
                     + interruptionError + ". O arquivo parcial foi baixado; retome usando essa linha como início.");
+            progressTracker.persist(uploadId);
         } else {
             progress.complete();
+            progressTracker.persist(uploadId);
+            progressTracker.deleteCompletedJobsExcept(uploadId);
         }
         
         // Return the written file as a download
@@ -423,6 +387,212 @@ public class FileUploadController {
     }
     
     
+    private BatchClassification classifyBatch(Request2LLM request,
+            List<CategorizationResponse> responses, Long uploadId) {
+        ClassificationResponseReconciler.Result reconciliation = responseReconciler
+                .reconcile(request.question(), responses);
+        if (!reconciliation.missingIds().isEmpty() || !reconciliation.duplicateIds().isEmpty()
+                || !reconciliation.unexpectedIds().isEmpty()) {
+            LOG.info("LLM response reconciliation for uploadId=" + uploadId + ": missing="
+                    + reconciliation.missingIds() + ", duplicate=" + reconciliation.duplicateIds()
+                    + ", unexpected=" + reconciliation.unexpectedIds());
+        }
+
+        Map<Long, CommentRow> comments = commentsById(reconciliation.responses());
+        Map<Long, ClassificationStatus> statuses = new HashMap<>();
+        Map<Long, String> reasons = new HashMap<>();
+        Map<Long, List<ClassificationValidator.Issue>> issues = new HashMap<>();
+        int successfulRows = 0;
+        int missingRows = 0;
+        for (Long commentId : request.question().getCommentIds()) {
+            CommentRow comment = comments.get(commentId);
+            ClassificationStatus status;
+            if (comment == null) {
+                status = ClassificationStatus.INVALID;
+                reasons.put(commentId, "The first pass returned no result for this comment.");
+                issues.put(commentId, List.of(new ClassificationValidator.Issue(
+                        "", "No result after the single second pass", -1)));
+                missingRows++;
+            } else {
+                ClassificationValidator.ValidationResult validation = classificationValidator.validate(comment);
+                boolean duplicate = reconciliation.duplicateIds().contains(commentId);
+                status = validation.hasHardErrors() || duplicate ? ClassificationStatus.INVALID
+                        : validation.requiresReview() ? ClassificationStatus.REVIEW : ClassificationStatus.VALID;
+                String reason = validation.hasHardErrors()
+                        ? ClassificationValidator.summarizeIssues(validation.issues()) : "";
+                if (duplicate) reason = appendReason(reason, "Duplicate result for commentId=" + commentId);
+                if (validation.requiresReview()) {
+                    reason = appendReason(reason,
+                            "Review: " + ClassificationValidator.summarizeIssues(validation.reviewReasons()));
+                }
+                if (!reason.isBlank()) reasons.put(commentId, reason);
+                if (status == ClassificationStatus.INVALID) issues.put(commentId, validation.issues());
+                for (CategoryCol category : comment.getCategories()) {
+                    if (category.getEvaluationType() == null) continue;
+                    String variable = classificationValidator.variableName(category.getEvaluationType());
+                    if (variable != null) category.setCode(
+                            classificationValidator.serializeCode(variable, category.getCode()));
+                }
+            }
+            statuses.put(commentId, status);
+            if (status == ClassificationStatus.VALID) successfulRows++;
+            if (status == ClassificationStatus.INVALID || status == ClassificationStatus.REVIEW) {
+                LOG.warn("Validation result uploadId=" + uploadId + ", commentId=" + commentId
+                        + ", status=" + status + ", reason=" + reasons.get(commentId));
+            }
+        }
+        return new BatchClassification(reconciliation, comments, statuses, reasons, issues,
+                request.question().getCommentIds().size(), successfulRows, missingRows);
+    }
+
+    private record BatchClassification(ClassificationResponseReconciler.Result reconciliation,
+            Map<Long, CommentRow> comments, Map<Long, ClassificationStatus> statuses,
+            Map<Long, String> reasons, Map<Long, List<ClassificationValidator.Issue>> issues,
+            int validatedRows, int successfulRows, int missingRows) {}
+
+    private RestoredBatches restoreCompletedBatches(List<Request2LLM> requests, boolean resuming,
+            boolean restartWholeJob, Long uploadId) {
+        Map<Long, CommentRow> comments = new LinkedHashMap<>();
+        Map<Long, ClassificationStatus> statuses = new LinkedHashMap<>();
+        Map<Long, String> reasons = new LinkedHashMap<>();
+        if (!resuming || restartWholeJob || requests.isEmpty()) {
+            return new RestoredBatches(null, comments, statuses, reasons, 0, 0, 0, 0, 0);
+        }
+
+        Question template = requests.get(0).question();
+        Question restoredQuestion = new Question(template.getRowZeroUserQuestion());
+        restoredQuestion.setRowZeroSystemQuestions(new ArrayList<>(template.getRowZeroSystemQuestions()));
+        int validatedRows = 0;
+        int successfulRows = 0;
+        int missingRows = 0;
+        int unexpectedIds = 0;
+        int duplicateIds = 0;
+        for (UploadBatchCheckpoint checkpoint : progressTracker.readBatchCheckpoints(uploadId)) {
+            for (int i = 0; i < checkpoint.commentIds().size(); i++) {
+                restoredQuestion.addNextLine(checkpoint.commentIds().get(i), checkpoint.texts().get(i));
+            }
+            comments.putAll(checkpoint.comments());
+            statuses.putAll(checkpoint.statuses());
+            reasons.putAll(checkpoint.reasons());
+            validatedRows += checkpoint.commentIds().size();
+            successfulRows += (int) checkpoint.statuses().values().stream()
+                    .filter(status -> status == ClassificationStatus.VALID).count();
+            missingRows += checkpoint.missingIds();
+            unexpectedIds += checkpoint.unexpectedIds();
+            duplicateIds += checkpoint.duplicateIds();
+        }
+        return new RestoredBatches(restoredQuestion, comments, statuses, reasons,
+                validatedRows, successfulRows, missingRows, unexpectedIds, duplicateIds);
+    }
+
+    private record RestoredBatches(Question question, Map<Long, CommentRow> comments,
+            Map<Long, ClassificationStatus> statuses, Map<Long, String> reasons,
+            int validatedRows, int successfulRows, int missingRows, int unexpectedIds, int duplicateIds) {}
+
+    private UploadSession prepareUpload(MultipartFile file, Long uploadId, Integer startLine,
+            Integer rowLimit, boolean resuming) throws IOException {
+        if (resuming) return prepareResumedUpload(uploadId);
+        if (file == null || file.isEmpty()) {
+            return UploadSession.error(ResponseEntity.badRequest().body(Map.of("message", "An Excel file is required.")));
+        }
+        Path jobDirectory = progressTracker.createJobDirectory(uploadId);
+        File inputFile = jobDirectory.resolve("input.xlsx").toFile();
+        file.transferTo(inputFile);
+        Integer effectiveStart = startLine != null && startLine > 0 ? startLine : null;
+        Integer effectiveLimit = rowLimit != null && rowLimit > 0 ? rowLimit : null;
+        return new UploadSession(inputFile.getAbsolutePath(), jobDirectory.resolve("output.xlsx").toString(),
+                effectiveStart, effectiveLimit, false, startLine, null);
+    }
+
+    private SecondPassOutcome runSecondPass(boolean firstPassSucceeded, Question allCommentsQuestion,
+            Map<Long, CommentRow> firstPassComments, Map<Long, ClassificationStatus> statuses,
+            Map<Long, String> reasons, Long uploadId, ProgressBar progress, int rowOffset,
+            String inputPath, String outputPath) {
+        if (!firstPassSucceeded || allCommentsQuestion == null
+                || statuses.values().stream().noneMatch(ClassificationStatus::requiresSecondPass)) return null;
+
+        SecondPassClassifier.Result result = secondPassClassifier.run(allCommentsQuestion,
+                firstPassComments, statuses, reasons,
+                count -> { progress.addSecondPassTotal(count); progressTracker.persist(uploadId); },
+                count -> { progress.completeSecondPassItems(count); progressTracker.persist(uploadId); });
+        writeSecondPassResults(allCommentsQuestion, result, rowOffset, inputPath, outputPath);
+        int successfulRows = (int) result.finalStatuses().values().stream()
+                .filter(status -> status == ClassificationStatus.VALID).count();
+        return new SecondPassOutcome(result.attempted(), result.correctedN(), result.resolvedR(),
+                result.promptCount(), result.promptDurationNanos(), successfulRows);
+    }
+
+    private void writeSecondPassResults(Question question, SecondPassClassifier.Result result,
+            int rowOffset, String inputPath, String outputPath) {
+        List<CategorizationResponse> finalResponses = responseFromComments(result.finalComments());
+        Input2xls output = Input2xls.fromCategorizationResponseList(finalResponses, rowOffset);
+        for (Long commentId : question.getCommentIds()) {
+            ClassificationStatus status = result.finalStatuses().get(commentId);
+            if (status == null) continue;
+            int row = Math.toIntExact(commentId);
+            output.markValidationStatus(row, classificationValidator.variableCount(), status,
+                    result.finalReasons().get(commentId));
+            if (status != ClassificationStatus.INVALID) continue;
+            markInvalidSecondPassRow(output, row, result.finalComments().get(commentId));
+        }
+        // Rebuild from the uploaded workbook to discard obsolete first-pass error styles.
+        dr.writeDocument(inputPath, outputPath, output);
+    }
+
+    private void markInvalidSecondPassRow(Input2xls output, int row, CommentRow comment) {
+        if (comment == null) {
+            for (int column = 0; column < classificationValidator.variableCount(); column++) {
+                output.markInvalid(row, column);
+            }
+            return;
+        }
+        ClassificationValidator.ValidationResult validation = classificationValidator.validate(comment);
+        for (ClassificationValidator.Issue issue : validation.issues()) {
+            if (issue.columnIndex() >= 0) output.markInvalid(row, issue.columnIndex());
+        }
+    }
+
+    private record SecondPassOutcome(int attempted, int correctedN, int resolvedR,
+            int promptCount, long promptDurationNanos, int successfulRows) {}
+
+    private UploadSession prepareResumedUpload(Long uploadId) {
+        UploadProgressState state = progressTracker.getState(uploadId);
+        if (state == null || "COMPLETED".equals(state.status())) {
+            return UploadSession.error(ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Map.of("message", "No resumable upload found.")));
+        }
+        if (!"INTERRUPTED".equals(state.status())) {
+            return UploadSession.error(ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(Map.of("message", "This upload is not interrupted.")));
+        }
+        if (!new File(state.inputPath()).isFile()) {
+            return UploadSession.error(ResponseEntity.status(HttpStatus.GONE)
+                    .body(Map.of("message", "The saved input file is missing.")));
+        }
+        boolean restartWholeJob = state.restartRequired() || state.current() >= state.total();
+        Integer effectiveStart = restartWholeJob
+                ? (state.requestedStartLine() == null ? 1 : state.requestedStartLine())
+                : Math.max(1, state.nextLine());
+        Integer effectiveLimit = restartWholeJob ? state.rowLimit()
+                : remainingLimit(state.rowLimit(), state.current());
+        return new UploadSession(state.inputPath(), state.outputPath(), effectiveStart,
+                effectiveLimit, restartWholeJob, state.requestedStartLine(), null);
+    }
+
+    private Integer remainingLimit(Integer rowLimit, int completedRows) {
+        if (rowLimit == null) return null;
+        int remaining = rowLimit - completedRows;
+        return remaining > 0 ? remaining : null;
+    }
+
+    private record UploadSession(String inputPath, String outputPath, Integer effectiveStart,
+            Integer effectiveLimit, boolean restartWholeJob, Integer progressStartLine,
+            ResponseEntity<?> errorResponse) {
+        private static UploadSession error(ResponseEntity<?> response) {
+            return new UploadSession(null, null, null, null, false, null, response);
+        }
+    }
+
     public int getRequestSize(List<Request2LLM> reqs, Integer limit) {
 		int size = 0;
 		for (Request2LLM r : reqs) {
@@ -450,42 +620,10 @@ public class FileUploadController {
         return List.of(response);
     }
 
-    private ResponseEntity<Map<String, String>> llmError(HttpStatus status, String message) {
-        return ResponseEntity.status(status)
-                .contentType(MediaType.APPLICATION_JSON)
-                .body(Map.of("message", message));
-    }
-
     private String appendReason(String current, String addition) {
         if (current == null || current.isBlank()) return addition;
         if (addition == null || addition.isBlank()) return current;
         return current + "; " + addition;
     }
 
-    private void validateResponseIds(Question question, List<CategorizationResponse> responses) {
-        java.util.Set<Long> expected = new java.util.HashSet<>(question.getCommentIds());
-        java.util.Set<Long> received = new java.util.HashSet<>();
-        if (responses != null) {
-            for (CategorizationResponse response : responses) {
-                if (response == null || response.getComments() == null) {
-                    throw new IllegalArgumentException("LLM response is missing comments");
-                }
-                for (CommentRow comment : response.getComments()) {
-                    if (comment == null || !expected.contains(comment.getCommentId())) {
-                        throw new IllegalArgumentException("LLM returned a missing or unexpected commentId");
-                    }
-                    if (!received.add(comment.getCommentId())) {
-                        throw new IllegalArgumentException("LLM returned a duplicate commentId");
-                    }
-                    if (comment.getCategories() == null || comment.getCategories().isEmpty()) {
-                        throw new IllegalArgumentException("LLM response has no categories for commentId=" + comment.getCommentId());
-                    }
-                }
-            }
-        }
-        if (!received.equals(expected)) {
-            throw new IllegalArgumentException("LLM response is missing one or more commentIds");
-        }
-    }
-    
 }
