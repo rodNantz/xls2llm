@@ -18,6 +18,7 @@ import org.springframework.stereotype.Component;
 import es.rodrigonant.p2ai.xls2llm.document.DocumentManager;
 import es.rodrigonant.p2ai.xls2llm.llmapi.LLMService;
 import es.rodrigonant.p2ai.xls2llm.model.Input2xls;
+import es.rodrigonant.p2ai.xls2llm.model.ProgressBar;
 import es.rodrigonant.p2ai.xls2llm.model.Request2LLM;
 import es.rodrigonant.p2ai.xls2llm.model.classification.CategorizationResponse;
 import es.rodrigonant.p2ai.xls2llm.model.classification.CategoryCol;
@@ -27,6 +28,7 @@ import es.rodrigonant.p2ai.xls2llm.validation.ClassificationValidator;
 import es.rodrigonant.p2ai.xls2llm.validation.ProjectProfile;
 import es.rodrigonant.p2ai.xls2llm.validation.ProjectProfileLoader;
 import es.rodrigonant.p2ai.xls2llm.validation.ClassificationResponseReconciler;
+import es.rodrigonant.p2ai.xls2llm.service.ProgressTracker;
 
 /** Command-line equivalent of the UI upload flow; enabled with xls2llm.cli.enabled=true. */
 @Component
@@ -40,6 +42,7 @@ public class CommandLineRunnerV1 implements ApplicationRunner {
     private final ClassificationValidator validator;
     private final ProjectProfileLoader profileLoader;
     private final ClassificationResponseReconciler responseReconciler;
+    private final ProgressTracker progressTracker;
 
     @Value("${xls2llm.cli.input:}")
     private String inputPath;
@@ -50,7 +53,7 @@ public class CommandLineRunnerV1 implements ApplicationRunner {
     @Value("${xls2llm.cli.start-line:1}")
     private Integer startLine;
 
-    @Value("${xls2llm.cli.row-limit:}")
+    @Value("${xls2llm.cli.row-limit:30}")
     private String rowLimitOption;
 
     public CommandLineRunnerV1(
@@ -58,12 +61,14 @@ public class CommandLineRunnerV1 implements ApplicationRunner {
             @Qualifier("gpt-service") LLMService llmService,
             ClassificationValidator validator,
             ProjectProfileLoader profileLoader,
-            ClassificationResponseReconciler responseReconciler) {
+            ClassificationResponseReconciler responseReconciler,
+            ProgressTracker progressTracker) {
         this.documents = documents;
         this.llmService = llmService;
         this.validator = validator;
         this.profileLoader = profileLoader;
         this.responseReconciler = responseReconciler;
+        this.progressTracker = progressTracker;
     }
 
     @Override
@@ -80,6 +85,15 @@ public class CommandLineRunnerV1 implements ApplicationRunner {
         Instant startedAt = Instant.now();
         List<Request2LLM> requests = documents.getDocument(inputPath, startLine, rowLimit, BATCH_SIZE);
         int totalRows = requests.stream().mapToInt(request -> request.question().getNextLines().size()).sum();
+        long progressId = startedAt.toEpochMilli();
+        while (progressTracker.getState(progressId) != null) progressId++;
+        ProgressBar progress = progressTracker.createCliJob(progressId, Math.max(1, totalRows),
+                java.nio.file.Path.of(inputPath).toAbsolutePath().normalize().toString(),
+                java.nio.file.Path.of(resolvedOutput).toAbsolutePath().normalize().toString(), startLine, rowLimit);
+        progress.setCheckpoint(0, startLine - 1, startLine);
+        progressTracker.persist(progressId);
+        System.out.printf("Execution ID: cli-%d; progress file: %s%n", progressId,
+                progressTracker.getProgressFilePath(progressId));
         int validatedRows = 0;
         int successfulRows = 0;
         int missingResultRows = 0;
@@ -88,6 +102,7 @@ public class CommandLineRunnerV1 implements ApplicationRunner {
         boolean wroteOutput = false;
         boolean llmUnavailable = false;
 
+        try {
         for (Request2LLM request : requests) {
             List<CategorizationResponse> responses;
             if (llmUnavailable) {
@@ -181,6 +196,10 @@ public class CommandLineRunnerV1 implements ApplicationRunner {
 
             processedRows += request.question().getNextLines().size();
             int progressPercent = totalRows == 0 ? 100 : processedRows * 100 / totalRows;
+            progress.setCheckpoint(totalRows == 0 ? 1 : processedRows,
+                    totalRows == 0 ? startLine : startLine + processedRows - 1,
+                    totalRows == 0 ? startLine : startLine + processedRows);
+            progressTracker.persist(progressId);
             System.out.printf("Progress: %3d%% (%d/%d rows)%n", progressPercent, processedRows, totalRows);
         }
 
@@ -197,16 +216,24 @@ public class CommandLineRunnerV1 implements ApplicationRunner {
         metadata.put("Rows missing LLM result", String.valueOf(missingResultRows));
         metadata.put("Unexpected LLM result IDs", String.valueOf(unexpectedResultIds));
         metadata.put("Validation success rate", successRate);
-        metadata.put("Execution ID", "cli-" + startedAt.toEpochMilli());
+        metadata.put("Execution ID", "cli-" + progressId);
         metadata.put("Started at (UTC)", startedAt.toString());
         documents.writeExecutionMetadata(inputPath, resolvedOutput, metadata);
 
+        progress.complete();
+        progressTracker.persist(progressId);
         System.out.printf("Processed %d rows; %d passed validation (%s). Output: %s%n",
                 validatedRows, successfulRows, successRate, resolvedOutput);
+        } catch (RuntimeException ex) {
+            String message = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
+            progress.interrupt(message);
+            progressTracker.persist(progressId);
+            throw ex;
+        }
     }
 
     private Integer parseRowLimit(String value) {
-        if (value == null || value.isBlank()) return null;
+        if (value == null || value.isBlank()) return 30;
         int rowLimit = Integer.parseInt(value);
         if (rowLimit < 1) throw new IllegalArgumentException("xls2llm.cli.row-limit must be positive");
         return rowLimit;

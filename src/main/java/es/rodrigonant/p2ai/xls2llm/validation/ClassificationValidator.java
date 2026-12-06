@@ -46,7 +46,7 @@ public class ClassificationValidator {
                 }
                 String code = category.getCode();
                 if (code == null || !(variable.codes().contains(code)
-                        || (variable.notApplicable() && profile.notApplicableAliases().contains(code)))) {
+                        || (variable.acceptsNotApplicable() && profile.notApplicableAliases().contains(code)))) {
                     issues.add(new Issue(variable.name(), "Code is outside the configured domain: " + code, index));
                 }
             }
@@ -71,16 +71,19 @@ public class ClassificationValidator {
             }
         }
 
-        for (ProjectProfile.Dependency dependency : profile.dependencies()) {
+        for (ProjectProfile.Dependency dependency : profile.hardRules()) {
             CategoryCol source = values.get(dependency.whenVariable());
             CategoryCol target = values.get(dependency.requireVariable());
             if (source == null || target == null || !matchesTrigger(profile, dependency.whenCode(), source.getCode())) continue;
             boolean isNotApplicable = profile.notApplicableAliases().contains(target.getCode());
-            boolean satisfied = dependency.requiredSemantic() == ProjectProfile.Semantic.NOT_APPLICABLE
-                    ? isNotApplicable
-                    : !isNotApplicable && profile.variables().stream()
-                            .filter(v -> v.name().equals(dependency.requireVariable()))
-                            .anyMatch(v -> v.codes().contains(target.getCode()));
+            boolean targetCodeIsConfigured = profile.variables().stream()
+                    .filter(v -> v.name().equals(dependency.requireVariable()))
+                    .anyMatch(v -> v.codes().contains(target.getCode()));
+            boolean satisfied = switch (dependency.requiredSemantic()) {
+                case NOT_APPLICABLE -> isNotApplicable;
+                case APPLICABLE -> !isNotApplicable && targetCodeIsConfigured;
+                case APPLICABLE_OR_NOT -> isNotApplicable || targetCodeIsConfigured;
+            };
             if (!satisfied) {
                 int index = profile.variables().stream().map(ProjectProfile.Variable::name)
                         .toList().indexOf(dependency.requireVariable());

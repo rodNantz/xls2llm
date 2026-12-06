@@ -61,6 +61,25 @@ class ClassificationValidatorTest {
 	}
 
     @Test
+    void allowsSubstantiveNotApplicableInAnActiveV1SubcategoryAndStructuralNineElsewhere() {
+        CommentRow attackWithoutMatchingSubtype = comment("0", "9", "9", "0", "9", "0");
+        CommentRow defenseWithoutMatchingSubtype = comment("1", "9", "9", "1", "7", "0");
+        CommentRow notApplicableBlock = comment("9", "9", "9", "9", "9", "9");
+
+        assertTrue(validator.validate(attackWithoutMatchingSubtype).valid());
+        assertTrue(validator.validate(defenseWithoutMatchingSubtype).valid());
+        assertTrue(validator.validate(notApplicableBlock).valid());
+
+        CommentRow blockViolation = comment("9", "9", "9", "1", "6", "1");
+        ClassificationValidator.ValidationResult result = validator.validate(blockViolation);
+        assertFalse(result.valid());
+        assertEquals(3, result.issues().size());
+        assertTrue(result.issues().stream().anyMatch(issue -> issue.variable().equals("V2")));
+        assertTrue(result.issues().stream().anyMatch(issue -> issue.variable().equals("V2.1")));
+        assertTrue(result.issues().stream().anyMatch(issue -> issue.variable().equals("V3")));
+    }
+
+    @Test
     void acceptsCorrectClassificationForVemNordesteSalvaAGenteComment() {
         // @nordeste131 @jairbolsonaro VEM NORDESTEEE!!!! SALVA A GENTEEEE
         CommentRow comment = comment("1", "9", "1", "0", "9", "0");

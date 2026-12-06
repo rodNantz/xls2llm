@@ -21,9 +21,16 @@ class UploadPageI18nTest {
         mockMvc.perform(get("/").param("lang", "en"))
                 .andExpect(status().isOk())
                 .andExpect(content().string(org.hamcrest.Matchers.containsString(
-                        "Codificação sobre o Nordeste e Nordestinos")))
+                        "Codificação de comentários sobre o Nordeste")))
                 .andExpect(content().string(org.hamcrest.Matchers.containsString(
                         "Classify an Excel spreadsheet")))
+                .andExpect(content().string(org.hamcrest.Matchers.containsString(
+                        "Resume previous upload")))
+                .andExpect(content().string(org.hamcrest.Matchers.containsString(
+                        "localStorage.getItem('xls2llm.uploadId')")))
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("triggerDownload(blob")))
+                .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString(
+                        "downloadSavedBtn"))))
                 .andExpect(content().string(org.hamcrest.Matchers.containsString(
                         "nordeste-eleicoes-2022")))
                 .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString(

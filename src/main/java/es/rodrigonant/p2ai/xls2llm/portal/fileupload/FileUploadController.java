@@ -372,6 +372,7 @@ public class FileUploadController {
         } else {
             progress.complete();
             progressTracker.persist(uploadId);
+            progressTracker.deleteCompletedJobsExcept(uploadId);
         }
         
         // Return the written file as a download

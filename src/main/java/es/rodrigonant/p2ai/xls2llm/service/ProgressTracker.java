@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.Comparator;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.springframework.beans.factory.annotation.Autowired;
@@ -45,13 +46,24 @@ public class ProgressTracker {
 
     public synchronized ProgressBar createJob(Long uploadId, int total, String inputPath,
             String outputPath, Integer startLine, Integer rowLimit) {
+        return createJob(uploadId, total, inputPath, outputPath, startLine, rowLimit, true);
+    }
+
+    public synchronized ProgressBar createCliJob(Long uploadId, int total, String inputPath,
+            String outputPath, Integer startLine, Integer rowLimit) {
+        return createJob(uploadId, total, inputPath, outputPath, startLine, rowLimit, false);
+    }
+
+    private synchronized ProgressBar createJob(Long uploadId, int total, String inputPath,
+            String outputPath, Integer startLine, Integer rowLimit, boolean resumable) {
         if (states.containsKey(uploadId)) {
             throw new IllegalArgumentException("An upload with this ID already exists: " + uploadId);
         }
         ProgressBar progress = new ProgressBar(total);
         progressMap.put(uploadId, progress);
-        UploadProgressState state = UploadProgressState.running(uploadId, total, inputPath,
-                outputPath, startLine, rowLimit);
+        UploadProgressState state = resumable
+                ? UploadProgressState.running(uploadId, total, inputPath, outputPath, startLine, rowLimit)
+                : UploadProgressState.runningCli(uploadId, total, inputPath, outputPath, startLine, rowLimit);
         states.put(uploadId, state);
         writeState(state);
         return progress;
@@ -63,6 +75,10 @@ public class ProgressTracker {
 
     public UploadProgressState getState(Long uploadId) {
         return states.get(uploadId);
+    }
+
+    public Path getProgressFilePath(Long uploadId) {
+        return progressFile(uploadId);
     }
 
     public Path createJobDirectory(Long uploadId) {
@@ -148,6 +164,23 @@ public class ProgressTracker {
         progressMap.remove(uploadId);
     }
 
+    public synchronized void deleteCompletedJobsExcept(Long uploadIdToKeep) {
+        for (UploadProgressState state : states.values()) {
+            if ((uploadIdToKeep != null && state.uploadId() == uploadIdToKeep)
+                    || !"COMPLETED".equals(state.status())) continue;
+            Path jobDirectory = progressFile(state.uploadId()).getParent();
+            try (var paths = Files.walk(jobDirectory)) {
+                for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
+                    Files.deleteIfExists(path);
+                }
+                states.remove(state.uploadId());
+                progressMap.remove(state.uploadId());
+            } catch (IOException e) {
+                LOG.warn("Unable to delete completed upload files for {}", state.uploadId(), e);
+            }
+        }
+    }
+
     private void restoreSavedProgress() {
         try {
             Files.createDirectories(jobsDirectory);
@@ -166,7 +199,7 @@ public class ProgressTracker {
                         } else if (state.current() > 0 && !Files.exists(Path.of(state.outputPath()))) {
                             state = state.restartFromBeginning(
                                     "Planilha de checkpoint ausente; a execução será retomada do início.");
-                        } else if (state.current() > 0 && !hasAllBatchCheckpoints(state)) {
+                        } else if (state.current() > 0 && state.supportsResume() && !hasAllBatchCheckpoints(state)) {
                             state = state.restartFromBeginning(
                                     "Dados de um lote concluído estão ausentes; a execução será refeita do início.");
                         } else if ("RUNNING".equals(state.status())) {

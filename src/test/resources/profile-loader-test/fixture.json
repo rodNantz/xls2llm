@@ -1,0 +1,10 @@
+{
+  "projectId": "fixture",
+  "version": "test",
+  "instructions": "Fixture prompt.",
+  "variables": [],
+  "notApplicableAliases": ["9"],
+  "notApplicableOutput": {},
+  "hardRules": [],
+  "instructionSections": ["${preferencias.md}"]
+}

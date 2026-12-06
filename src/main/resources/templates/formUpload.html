@@ -178,7 +178,6 @@
         <div id="percentageText">0%</div>
         <div id="progressDetails"></div>
         <button type="button" id="resumeBtn" hidden th:text="#{ui.progress.resume}">Resume previous upload</button>
-        <button type="button" id="downloadSavedBtn" hidden th:text="#{ui.progress.downloadSaved}">Download saved spreadsheet</button>
         <div id="secondPassContainer" hidden>
             <div id="secondPassLabel" th:text="#{ui.progress.secondPass}">Second pass</div>
             <progress id="secondPassBar" value="0" max="100"></progress>
@@ -204,7 +203,6 @@
         uploadError: /*[[#{ui.error.upload}]]*/ 'Upload failed ({0}). Please try again.',
         resumeLine: /*[[#{ui.error.resumeLine}]]*/ 'Resume from comment {0}.',
         resume: /*[[#{ui.progress.resume}]]*/ 'Resume previous upload',
-        downloadSaved: /*[[#{ui.progress.downloadSaved}]]*/ 'Download saved spreadsheet'
     };
 
     function formatMessage(template, ...values) {
@@ -225,7 +223,6 @@
     const secondPassBar = document.getElementById('secondPassBar');
     const secondPassDetails = document.getElementById('secondPassDetails');
     const resumeBtn = document.getElementById('resumeBtn');
-    const downloadSavedBtn = document.getElementById('downloadSavedBtn');
 
     function renderSecondPassProgress(data) {
         const total = data.secondPassTotal || 0;
@@ -267,14 +264,12 @@
                     errorDiv.textContent = `${data.error} ${formatMessage(uiMessages.resumeLine, data.nextLine)}`;
                     errorDiv.classList.add('show');
                     resumeBtn.hidden = false;
-                    downloadSavedBtn.hidden = false;
                     return false;
                 }
                 if (data.status === 'COMPLETED') {
                     progressContainer.classList.add('completed');
                     statusText.textContent = uiMessages.completed;
                     resumeBtn.hidden = true;
-                    downloadSavedBtn.hidden = false;
                     return false;
                 }
                 return true;
@@ -307,7 +302,6 @@
             percentageText.textContent = progress.percentage + '%';
             progressDetails.textContent = formatMessage(uiMessages.saved, progress.current, progress.total);
             statusText.textContent = uiMessages.completed;
-            downloadSavedBtn.hidden = false;
             return;
         }
         currentUploadId = savedUploadId;
@@ -323,9 +317,7 @@
             errorDiv.textContent = `${progress.error} ${formatMessage(uiMessages.resumeLine, progress.nextLine)}`;
             errorDiv.classList.add('show');
             resumeBtn.hidden = false;
-            downloadSavedBtn.hidden = false;
         } else {
-            downloadSavedBtn.hidden = true;
             statusText.textContent = uiMessages.processing;
             pollInterval = setInterval(async () => {
                 if (!(await pollProgress(currentUploadId))) clearInterval(pollInterval);
@@ -339,19 +331,23 @@
             throw new Error(body.message || formatMessage(uiMessages.uploadError, response.status));
         }
         const blob = await response.blob();
-        const url = window.URL.createObjectURL(blob);
         const disposition = response.headers.get('content-disposition');
         const match = disposition ? disposition.match(/filename="?([^\"]+)"?/) : null;
-        const anchor = document.createElement('a');
-        anchor.href = url;
-        anchor.download = match ? match[1] : 'result.xlsx';
-        document.body.appendChild(anchor);
-        anchor.click();
-        window.URL.revokeObjectURL(url);
-        anchor.remove();
+        triggerDownload(blob, match ? match[1] : 'result.xlsx');
         const statusResponse = await fetch(`/api/upload/${uploadId}/progress`);
         const finalState = statusResponse.ok ? await statusResponse.json() : null;
         if (finalState && finalState.status === 'COMPLETED') localStorage.removeItem('xls2llm.uploadId');
+    }
+
+    function triggerDownload(blob, fileName) {
+        const url = window.URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = fileName;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        window.setTimeout(() => window.URL.revokeObjectURL(url), 1000);
     }
 
     resumeBtn.addEventListener('click', async () => {
@@ -376,18 +372,6 @@
         }
     });
 
-    downloadSavedBtn.addEventListener('click', async () => {
-        if (currentUploadId === null) return;
-        try {
-            const response = await fetch(`/api/upload/${currentUploadId}/download`);
-            if (!response.ok) throw new Error(formatMessage(uiMessages.uploadError, response.status));
-            await downloadCompletedResponse(response, currentUploadId);
-        } catch (error) {
-            errorDiv.textContent = error.message;
-            errorDiv.classList.add('show');
-        }
-    });
-
     uploadForm.addEventListener('submit', async (e) => {
         e.preventDefault();
         console.log('Form submission started, preventing default behavior');
@@ -408,7 +392,6 @@
         progressContainer.classList.add('active');
         progressContainer.classList.remove('interrupted', 'completed');
         resumeBtn.hidden = true;
-        downloadSavedBtn.hidden = true;
         submitBtn.disabled = true;
         progressBar.value = 0;
         percentageText.textContent = '0%';
@@ -445,7 +428,6 @@
 
             if (response.ok) {
                 const blob = await response.blob();
-                const url = window.URL.createObjectURL(blob);
                 
                 const contentDisposition = response.headers.get('content-disposition');
                 const fileNameMatch = contentDisposition ? contentDisposition.match(/filename="?([^"]+)"?/) : null;
@@ -468,18 +450,11 @@
                         progressContainer.classList.add('completed');
                         statusText.textContent = uiMessages.completed;
                         localStorage.removeItem('xls2llm.uploadId');
-                        downloadSavedBtn.hidden = false;
                     }
                 }
 
                 // Trigger download
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = downloadFileName;
-                document.body.appendChild(a);
-                a.click();
-                window.URL.revokeObjectURL(url);
-                document.body.removeChild(a);
+                triggerDownload(blob, downloadFileName);
                 console.log('Download triggered for:', downloadFileName);
 
                 // Re-enable submit button after delay, keep form data for next upload

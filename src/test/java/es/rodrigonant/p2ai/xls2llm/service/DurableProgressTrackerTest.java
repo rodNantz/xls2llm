@@ -119,6 +119,28 @@ class DurableProgressTrackerTest {
     }
 
     @Test
+    void preservesCliProgressAfterRestartWithoutTreatingItAsResumable() throws Exception {
+        Path input = Files.writeString(jobsDirectory.resolve("cli-input.xlsx"), "fixture input");
+        Path output = Files.writeString(jobsDirectory.resolve("cli-output.xlsx"), "fixture output");
+        ProgressTracker tracker = new ProgressTracker(new ObjectMapper(), jobsDirectory.toString());
+        var progress = tracker.createCliJob(212L, 30, input.toString(), output.toString(), 5, 30);
+        progress.setCheckpoint(20, 24, 25);
+        tracker.persist(212L);
+
+        Path manifest = tracker.getProgressFilePath(212L);
+        UploadProgressState saved = new ObjectMapper().readValue(manifest.toFile(), UploadProgressState.class);
+        assertFalse(saved.supportsResume());
+
+        ProgressTracker restarted = new ProgressTracker(new ObjectMapper(), jobsDirectory.toString());
+
+        assertEquals("INTERRUPTED", restarted.getProgress(212L).getStatus());
+        assertEquals(20, restarted.getProgress(212L).getCurrState());
+        assertEquals(24, restarted.getProgress(212L).getLastCompletedLine());
+        assertEquals(25, restarted.getProgress(212L).getNextLine());
+        assertFalse(restarted.getState(212L).restartRequired());
+    }
+
+    @Test
     void quarantinesCorruptManifestWithoutBlockingOtherRecoverableJobs() throws Exception {
         Path input = Files.writeString(jobsDirectory.resolve("source.xlsx"), "fixture input");
         ProgressTracker tracker = new ProgressTracker(new ObjectMapper(), jobsDirectory.toString());
@@ -142,5 +164,32 @@ class DurableProgressTrackerTest {
 
         assertThrows(IllegalArgumentException.class, () -> tracker.createJob(505L, 10,
                 input.toString(), jobsDirectory.resolve("other.xlsx").toString(), null, null));
+    }
+
+    @Test
+    void deletesOlderCompletedJobsButKeepsLatestAndInterruptedJobs() throws Exception {
+        Path input = Files.writeString(jobsDirectory.resolve("source.xlsx"), "fixture input");
+        ProgressTracker tracker = new ProgressTracker(new ObjectMapper(), jobsDirectory.toString());
+        var olderCompleted = tracker.createJob(601L, 1, input.toString(),
+                jobsDirectory.resolve("601/output.xlsx").toString(), null, null);
+        olderCompleted.complete();
+        tracker.persist(601L);
+        var latestCompleted = tracker.createJob(602L, 1, input.toString(),
+                jobsDirectory.resolve("602/output.xlsx").toString(), null, null);
+        latestCompleted.complete();
+        tracker.persist(602L);
+        var interrupted = tracker.createJob(603L, 1, input.toString(),
+                jobsDirectory.resolve("603/output.xlsx").toString(), null, null);
+        interrupted.interrupt("fixture interruption");
+        tracker.persist(603L);
+
+        tracker.deleteCompletedJobsExcept(602L);
+
+        assertFalse(Files.exists(jobsDirectory.resolve("601")));
+        assertTrue(Files.exists(jobsDirectory.resolve("602/progress.json")));
+        assertTrue(Files.exists(jobsDirectory.resolve("603/progress.json")));
+        assertEquals("COMPLETED", tracker.getState(602L).status());
+        assertEquals("INTERRUPTED", tracker.getState(603L).status());
+        assertEquals(null, tracker.getState(601L));
     }
 }
