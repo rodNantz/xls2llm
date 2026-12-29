@@ -30,6 +30,9 @@ public class Question {
 	private List<Long> commentIds;
 	private final Map<Long, String> secondPassModes = new HashMap<>();
 	private final Map<Long, String> secondPassContexts = new HashMap<>();
+	private final Map<Long, Integer> secondPassAttempts = new HashMap<>();
+	private final Map<Long, Integer> secondPassMaxAttempts = new HashMap<>();
+	private final Map<Long, Boolean> finalRetakes = new HashMap<>();
 
 	
 	public Question(String mainQuestion) {
@@ -70,8 +73,16 @@ public class Question {
 	}
 
 	public void setSecondPassContext(long commentId, String mode, String context) {
+		setSecondPassContext(commentId, mode, context, 1, 1, true);
+	}
+
+	public void setSecondPassContext(long commentId, String mode, String context,
+			int attempt, int maxAttempts, boolean finalRetake) {
 		secondPassModes.put(commentId, mode);
 		if (context != null && !context.isBlank()) secondPassContexts.put(commentId, context);
+		secondPassAttempts.put(commentId, attempt);
+		secondPassMaxAttempts.put(commentId, maxAttempts);
+		finalRetakes.put(commentId, finalRetake);
 	}
 	
 	public String getRowZeroUserQuestion() {
@@ -169,6 +180,9 @@ public class Question {
 					sb.append(", \"secondPassMode\": \"").append(escapeJson(secondPassModes.get(commentId))).append("\"");
 					String context = secondPassContexts.get(commentId);
 					if (context != null) sb.append(", \"previousResultContext\": \"").append(escapeJson(context)).append("\"");
+					sb.append(", \"retakeAttempt\": ").append(secondPassAttempts.get(commentId));
+					sb.append(", \"maxRetakes\": ").append(secondPassMaxAttempts.get(commentId));
+					sb.append(", \"finalRetake\": ").append(finalRetakes.get(commentId));
 				}
 				sb.append("}");
 				sb.append("\n\n");

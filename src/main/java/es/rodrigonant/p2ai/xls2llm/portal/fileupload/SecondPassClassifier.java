@@ -27,9 +27,10 @@ import es.rodrigonant.p2ai.xls2llm.model.classification.ClassificationStatus;
 import es.rodrigonant.p2ai.xls2llm.model.classification.CommentRow;
 import es.rodrigonant.p2ai.xls2llm.validation.ClassificationResponseReconciler;
 import es.rodrigonant.p2ai.xls2llm.validation.ClassificationValidator;
+import es.rodrigonant.p2ai.xls2llm.validation.ProjectProfile;
 import es.rodrigonant.p2ai.xls2llm.validation.ProjectProfileLoader;
 
-/** Runs one bounded second pass over only hard-invalid and review-required comments. */
+/** Runs bounded, history-aware retakes over hard-invalid and review-required comments. */
 @Component
 public class SecondPassClassifier {
     private static final Logger LOG = LoggerFactory.getLogger(SecondPassClassifier.class);
@@ -40,6 +41,8 @@ public class SecondPassClassifier {
     private final ProjectProfileLoader profileLoader;
     private final int batchSize;
     private final int concurrency;
+    private final int maxRetakes;
+    private final ClassificationStatus finalReviewStatus;
 
     public SecondPassClassifier(@Qualifier("gpt-service") LLMService llmService,
             ClassificationValidator validator,
@@ -52,8 +55,11 @@ public class SecondPassClassifier {
         this.profileLoader = profileLoader;
         if (batchSize < 1) throw new IllegalArgumentException("Second-pass batch size must be positive");
         if (concurrency < 1) throw new IllegalArgumentException("Second-pass concurrency must be positive");
+        ProjectProfile.RetakePolicy policy = profileLoader.getProfile().effectiveRetakePolicy();
         this.batchSize = batchSize;
         this.concurrency = concurrency;
+        this.maxRetakes = policy.maxRetakes();
+        this.finalReviewStatus = policy.finalUnresolvedReviewStatus();
     }
 
     public Result run(Question originalQuestion, Map<Long, CommentRow> originalComments,
@@ -67,10 +73,9 @@ public class SecondPassClassifier {
         Map<Long, CommentRow> finalComments = new LinkedHashMap<>(originalComments);
         Map<Long, ClassificationStatus> finalStatuses = new HashMap<>(initialStatuses);
         Map<Long, String> finalReasons = new HashMap<>(initialReasons);
-        int attempts = 0;
         int correctedN = 0;
         int resolvedR = 0;
-        List<RetryItem> candidates = new ArrayList<>();
+        List<RetryItem> pending = new ArrayList<>();
 
         Map<Long, String> textById = new HashMap<>();
         for (int i = 0; i < originalQuestion.getCommentIds().size(); i++) {
@@ -79,133 +84,210 @@ public class SecondPassClassifier {
         for (Long commentId : originalQuestion.getCommentIds()) {
             ClassificationStatus status = initialStatuses.get(commentId);
             if (status != null && status.requiresSecondPass()) {
-                candidates.add(new RetryItem(commentId, textById.get(commentId), status,
-                        initialReasons.getOrDefault(commentId, ""), originalComments.get(commentId)));
+                CommentRow firstComment = originalComments.get(commentId);
+                RetryItem item = new RetryItem(commentId, textById.get(commentId), status,
+                        initialReasons.getOrDefault(commentId, ""), firstComment);
+                item.history.add(formatAttempt(0, status, item.initialReason, firstComment));
+                pending.add(item);
             }
         }
-        if (candidates.isEmpty()) return new Result(finalComments, finalStatuses, finalReasons,
-                attempts, correctedN, resolvedR, 0, 0L);
-        onCandidatesDiscovered.accept(candidates.size());
+        if (pending.isEmpty()) return new Result(finalComments, finalStatuses, finalReasons,
+                0, 0, 0, 0, 0L);
+        onCandidatesDiscovered.accept(pending.size());
+        int attempted = pending.size();
 
-        List<List<RetryItem>> batches = new ArrayList<>();
-        for (int start = 0; start < candidates.size(); start += batchSize) {
-            batches.add(candidates.subList(start, Math.min(start + batchSize, candidates.size())));
-        }
-        attempts = candidates.size();
         AtomicInteger promptCount = new AtomicInteger();
         AtomicLong promptDurationNanos = new AtomicLong();
-        ExecutorService executor = Executors.newFixedThreadPool(Math.min(concurrency, batches.size()));
+        ExecutorService executor = Executors.newFixedThreadPool(Math.min(concurrency,
+                Math.max(1, (pending.size() + batchSize - 1) / batchSize)));
         try {
-            List<Future<List<CategorizationResponse>>> calls = new ArrayList<>();
-            for (List<RetryItem> batch : batches) {
-                Question secondQuestion = buildSecondPassQuestion(originalQuestion, batch);
-                calls.add(executor.submit(() -> {
-                    long started = System.nanoTime();
-                    promptCount.incrementAndGet();
+            for (int attempt = 1; attempt <= maxRetakes && !pending.isEmpty(); attempt++) {
+                boolean finalRetake = attempt == maxRetakes;
+                List<List<RetryItem>> batches = batches(pending);
+                List<Future<List<CategorizationResponse>>> calls = new ArrayList<>();
+                for (List<RetryItem> batch : batches) {
+                    Question retryQuestion = buildRetakeQuestion(originalQuestion, batch, attempt, finalRetake);
+                    calls.add(executor.submit(() -> {
+                        long started = System.nanoTime();
+                        promptCount.incrementAndGet();
+                        try {
+                            return llmService.promptCategorization(retryQuestion, new ArrayList<>());
+                        } finally {
+                            promptDurationNanos.addAndGet(System.nanoTime() - started);
+                        }
+                    }));
+                }
+
+                List<RetryItem> nextPending = new ArrayList<>();
+                for (int batchIndex = 0; batchIndex < batches.size(); batchIndex++) {
+                    List<RetryItem> batch = batches.get(batchIndex);
+                    List<CategorizationResponse> rawResponses = null;
+                    String callFailure = null;
                     try {
-                        return llmService.promptCategorization(secondQuestion, new ArrayList<>());
-                    } finally {
-                        promptDurationNanos.addAndGet(System.nanoTime() - started);
+                        rawResponses = calls.get(batchIndex).get();
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException("Interrupted while waiting for retake results", interrupted);
+                    } catch (ExecutionException retakeFailure) {
+                        Throwable cause = retakeFailure.getCause();
+                        callFailure = cause instanceof RuntimeException runtime ? messageOf(runtime)
+                                : cause == null ? retakeFailure.getMessage() : cause.toString();
+                        LOG.warn("Retake {} failed for commentIds={} (preserving the latest results): {}",
+                                attempt, batch.stream().map(RetryItem::commentId).toList(), callFailure, cause);
                     }
-                }));
-            }
 
-            // Calls overlap, while reconciliation and all result updates remain serialized here.
-            for (int batchIndex = 0; batchIndex < batches.size(); batchIndex++) {
-                List<RetryItem> batch = batches.get(batchIndex);
-                List<CategorizationResponse> rawResponses;
-                try {
-                    rawResponses = calls.get(batchIndex).get();
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                    throw new IllegalStateException("Interrupted while waiting for second-pass results", interrupted);
-                } catch (ExecutionException secondPassFailure) {
-                    Throwable cause = secondPassFailure.getCause();
-                    String detail = cause instanceof RuntimeException runtime ? messageOf(runtime)
-                            : cause == null ? secondPassFailure.getMessage() : cause.toString();
-                    LOG.warn("Second pass failed for commentIds={} (preserving first-pass results): {}",
-                            batch.stream().map(RetryItem::commentId).toList(), detail, cause);
-                    for (RetryItem item : batch) {
-                        finalReasons.put(item.commentId(), append(finalReasons.get(item.commentId()),
-                                "Second pass unavailable; original result retained: " + detail));
-                    }
-                    onCandidatesSettled.accept(batch.size());
-                    continue;
-                }
-
-                Question secondQuestion = buildSecondPassQuestion(originalQuestion, batch);
-                ClassificationResponseReconciler.Result reconciliation = reconciler.reconcile(secondQuestion,
-                        rawResponses);
-                Map<Long, CommentRow> secondComments = commentsById(reconciliation.responses());
-                for (RetryItem item : batch) {
-                CommentRow secondComment = secondComments.get(item.commentId());
-                if (secondComment == null || reconciliation.duplicateIds().contains(item.commentId())) {
-                    finalReasons.put(item.commentId(), append(finalReasons.get(item.commentId()),
-                            "Second pass returned no unique result; original result retained."));
-                    continue;
-                }
-
-                ClassificationValidator.ValidationResult secondValidation = validator.validate(secondComment);
-                if (item.initialStatus() == ClassificationStatus.INVALID) {
-                    finalComments.put(item.commentId(), secondComment);
-                    if (secondValidation.hasHardErrors()) {
-                        finalStatuses.put(item.commentId(), ClassificationStatus.INVALID);
-                        finalReasons.put(item.commentId(), append(
-                                ClassificationValidator.summarizeIssues(secondValidation.issues()),
-                                "Second pass did not resolve the hard validation errors."));
-                    } else if (secondValidation.requiresReview()) {
-                        finalStatuses.put(item.commentId(), ClassificationStatus.REVIEW);
-                        finalReasons.put(item.commentId(), "Second pass corrected hard errors; "
-                                + ClassificationValidator.summarizeIssues(secondValidation.reviewReasons()));
+                    if (callFailure != null) {
+                        for (RetryItem item : batch) {
+                            String failure = "Retake " + attempt + " unavailable: " + callFailure;
+                            item.history.add(failure);
+                            finalReasons.put(item.commentId, append(finalReasons.get(item.commentId), failure));
+                            if (!finalRetake) nextPending.add(item);
+                        }
                     } else {
-                        finalStatuses.put(item.commentId(), ClassificationStatus.VALID);
-                        finalReasons.put(item.commentId(), "Retake passed");
-                        correctedN++;
+                        Question retryQuestion = buildRetakeQuestion(originalQuestion, batch, attempt, finalRetake);
+                        ClassificationResponseReconciler.Result reconciliation = reconciler.reconcile(retryQuestion,
+                                rawResponses);
+                        Map<Long, CommentRow> retryComments = commentsById(reconciliation.responses());
+                        for (RetryItem item : batch) {
+                            CommentRow retryComment = retryComments.get(item.commentId);
+                            if (retryComment == null || reconciliation.duplicateIds().contains(item.commentId)) {
+                                String failure = "Retake " + attempt + " returned no unique result; previous result retained.";
+                                item.history.add(failure);
+                                finalReasons.put(item.commentId, append(finalReasons.get(item.commentId), failure));
+                                if (!finalRetake) nextPending.add(item);
+                                continue;
+                            }
+
+                            ClassificationValidator.ValidationResult validation = validator.validate(retryComment);
+                            item.history.add(formatAttempt(attempt,
+                                    validation.hasHardErrors() ? ClassificationStatus.INVALID
+                                            : validation.requiresReview() ? ClassificationStatus.REVIEW
+                                                    : ClassificationStatus.VALID,
+                                    validationSummary(validation), retryComment));
+                            item.latestComment = retryComment;
+
+                            if (validation.hasHardErrors()) {
+                                item.status = ClassificationStatus.INVALID;
+                                finalComments.put(item.commentId, retryComment);
+                                finalStatuses.put(item.commentId, ClassificationStatus.INVALID);
+                                finalReasons.put(item.commentId, append(finalReasons.get(item.commentId),
+                                        "Retake " + attempt + " hard validation errors: "
+                                                + ClassificationValidator.summarizeIssues(validation.issues())));
+                            } else if (validation.requiresReview()) {
+                                item.status = ClassificationStatus.REVIEW;
+                                finalComments.put(item.commentId, retryComment);
+                                finalStatuses.put(item.commentId, ClassificationStatus.REVIEW);
+                                finalReasons.put(item.commentId, append(finalReasons.get(item.commentId),
+                                        "Retake " + attempt + " still requires review: "
+                                                + ClassificationValidator.summarizeIssues(validation.reviewReasons())));
+                            } else if (item.status == ClassificationStatus.INVALID) {
+                                item.status = ClassificationStatus.VALID;
+                                finalComments.put(item.commentId, retryComment);
+                                finalStatuses.put(item.commentId, ClassificationStatus.VALID);
+                                finalReasons.put(item.commentId, append(finalReasons.get(item.commentId),
+                                        "Retake " + attempt + " passed validation"));
+                                if (item.initialStatus == ClassificationStatus.INVALID) correctedN++;
+                            } else if (sameCodes(item.firstComment, retryComment)) {
+                                item.status = ClassificationStatus.VALID;
+                                finalComments.put(item.commentId, retryComment);
+                                finalStatuses.put(item.commentId, ClassificationStatus.VALID);
+                                finalReasons.put(item.commentId, append(finalReasons.get(item.commentId),
+                                        "Retake " + attempt + " passed; classifications agree with the first pass"));
+                                if (item.initialStatus == ClassificationStatus.REVIEW) resolvedR++;
+                            } else {
+                                item.status = ClassificationStatus.REVIEW;
+                                finalStatuses.put(item.commentId, ClassificationStatus.REVIEW);
+                                finalReasons.put(item.commentId, append(finalReasons.get(item.commentId),
+                                        "Retake " + attempt + " produced valid codes that disagree with the first pass; "
+                                                + "alternative codes: " + formatCodes(retryComment)
+                                                + ". Original classification retained for review."));
+                            }
+
+                            if (item.status == ClassificationStatus.INVALID || item.status == ClassificationStatus.REVIEW) {
+                                if (!finalRetake) nextPending.add(item);
+                            }
+                        }
                     }
-                } else {
-                    CommentRow firstComment = item.firstComment();
-                    if (firstComment != null && !secondValidation.hasHardErrors()
-                            && !secondValidation.requiresReview() && sameCodes(firstComment, secondComment)) {
-                        finalComments.put(item.commentId(), secondComment);
-                        finalStatuses.put(item.commentId(), ClassificationStatus.VALID);
-                        finalReasons.put(item.commentId(), "Retake passed");
-                        resolvedR++;
-                    } else {
-                        finalStatuses.put(item.commentId(), ClassificationStatus.REVIEW);
-                        finalReasons.put(item.commentId(), append(item.initialReason(), describeSecondOpinion(
-                                secondComment, secondValidation)));
+
+                    int settledNow = batch.size() - (finalRetake ? 0 : (int) batch.stream()
+                            .filter(item -> nextPending.contains(item)).count());
+                    if (finalRetake) {
+                        onCandidatesSettled.accept(batch.size());
+                    } else if (settledNow > 0) {
+                        onCandidatesSettled.accept(settledNow);
                     }
                 }
-                }
-                onCandidatesSettled.accept(batch.size());
+                pending = nextPending;
             }
         } finally {
             executor.shutdownNow();
         }
 
-        return new Result(finalComments, finalStatuses, finalReasons, attempts, correctedN, resolvedR,
+        // REVIEW is an intermediate state only. A terminal policy is applied after the last retake,
+        // including when that call failed or returned no unique result.
+        for (Long commentId : originalQuestion.getCommentIds()) {
+            if (finalStatuses.get(commentId) == ClassificationStatus.REVIEW) {
+                String reason = "Final review after " + maxRetakes + " retake(s) remained unresolved; "
+                        + "terminal policy applied: " + finalReviewStatus;
+                finalStatuses.put(commentId, finalReviewStatus);
+                finalReasons.put(commentId, append(finalReasons.get(commentId), reason));
+            }
+        }
+
+        return new Result(finalComments, finalStatuses, finalReasons, attempted, correctedN, resolvedR,
                 promptCount.get(), promptDurationNanos.get());
     }
 
-    private Question buildSecondPassQuestion(Question original, List<RetryItem> batch) {
+    private List<List<RetryItem>> batches(List<RetryItem> items) {
+        List<List<RetryItem>> result = new ArrayList<>();
+        for (int start = 0; start < items.size(); start += batchSize) {
+            result.add(items.subList(start, Math.min(start + batchSize, items.size())));
+        }
+        return result;
+    }
+
+    private Question buildRetakeQuestion(Question original, List<RetryItem> batch, int attempt,
+            boolean finalRetake) {
         Question question = new Question(original.getRowZeroUserQuestion());
         question.setRowZeroSystemQuestions(new ArrayList<>(original.getRowZeroSystemQuestions()));
-        question.addRowZeroSystemQuestion("SECOND PASS: Return exactly one complete result for each supplied commentId. "
-                + "For TARGETED_CORRECTION items, use the validation issue and previous codes to repair the result; "
-                + "preserve unaffected valid codes where appropriate. For INDEPENDENT_SECOND_OPINION items, "
-                + "classify the comment independently without inferring or seeing a previous answer. "
-                + "Follow all project-profile rules and return the full structured schema.");
+        question.addRowZeroSystemQuestion("RETAKE " + attempt + " OF " + maxRetakes + ". "
+                + "The supplied attempt history and validator findings are diagnostic context, not ground truth. "
+                + "Reassess the original comment under all project-profile rules; preserve unaffected codes when appropriate. "
+                + (finalRetake
+                        ? "THIS IS THE FINAL RETAKE. Return your best-supported classification. Do not hide genuine uncertainty: "
+                                + "if uncertainty remains, report it truthfully in ambiguous and reviewReason; the application "
+                                + "will apply its configured terminal policy and will not emit an intermediate REVIEW status."
+                        : "Correct the unresolved validation findings and report any remaining uncertainty truthfully."));
         for (RetryItem item : batch) {
-            question.addNextLine(item.commentId(), item.text());
-            if (item.initialStatus() == ClassificationStatus.INVALID) {
-                question.setSecondPassContext(item.commentId(), "TARGETED_CORRECTION",
-                        "Validation issue: " + item.initialReason() + ". Previous codes: "
-                                + formatCodes(item.firstComment()));
-            } else {
-                question.setSecondPassContext(item.commentId(), "INDEPENDENT_SECOND_OPINION", null);
-            }
+            question.addNextLine(item.commentId, item.text);
+            String mode = item.status == ClassificationStatus.INVALID
+                    ? "TARGETED_CORRECTION" : "REVIEW_WITH_ATTEMPT_HISTORY";
+            String context = "Complete prior attempts for this commentId:\n" + String.join("\n---\n", item.history)
+                    + "\nLatest validator findings: " + (item.latestComment == null
+                            ? item.initialReason : validationSummary(validator.validate(item.latestComment)));
+            question.setSecondPassContext(item.commentId, mode, context, attempt, maxRetakes, finalRetake);
         }
         return question;
+    }
+
+    private String formatAttempt(int attempt, ClassificationStatus status, String findings, CommentRow comment) {
+        return "Attempt " + attempt + " status=" + status + "; findings=" + findings
+                + "; codes=" + formatCodes(comment)
+                + "; ambiguous=" + (comment != null && comment.isAmbiguous())
+                + "; reviewReason=" + (comment == null ? "" : safe(comment.getReviewReason()))
+                + "; justification=" + (comment == null ? "" : safe(comment.getJustification()))
+                + "; triggerSpans=" + (comment == null || comment.getTriggerSpans() == null
+                        ? "<missing>" : comment.getTriggerSpans());
+    }
+
+    private String validationSummary(ClassificationValidator.ValidationResult validation) {
+        String hard = ClassificationValidator.summarizeIssues(validation.issues());
+        String review = ClassificationValidator.summarizeIssues(validation.reviewReasons());
+        return "hardErrors=[" + hard + "]; reviewReasons=[" + review + "]";
+    }
+
+    private String safe(String value) {
+        return value == null ? "" : value;
     }
 
     private Map<Long, CommentRow> commentsById(List<CategorizationResponse> responses) {
@@ -239,22 +321,7 @@ public class SecondPassClassifier {
 
     private String formatCodes(CommentRow comment) {
         if (comment == null) return "no previous result";
-        Map<String, String> codes = codesByName(comment);
-        return codes.toString();
-    }
-
-    private String describeSecondOpinion(CommentRow comment,
-            ClassificationValidator.ValidationResult validation) {
-        if (validation.hasHardErrors()) {
-            return "Second opinion failed hard validation: "
-                    + ClassificationValidator.summarizeIssues(validation.issues());
-        }
-        if (validation.requiresReview()) {
-            return "Second opinion also requires review: "
-                    + ClassificationValidator.summarizeIssues(validation.reviewReasons());
-        }
-        return "Second opinion disagrees; alternative codes: " + formatCodes(comment)
-                + ". Original classification retained for review.";
+        return codesByName(comment).toString();
     }
 
     private String append(String first, String second) {
@@ -277,8 +344,35 @@ public class SecondPassClassifier {
         return detail.toString();
     }
 
-    private record RetryItem(long commentId, String text, ClassificationStatus initialStatus, String initialReason,
-            CommentRow firstComment) {}
+    private static final class RetryItem {
+        private final long commentId;
+        private final String text;
+        private final ClassificationStatus initialStatus;
+        private final String initialReason;
+        private final CommentRow firstComment;
+        private final List<String> history = new ArrayList<>();
+        private ClassificationStatus status;
+        private CommentRow latestComment;
+
+        private RetryItem(long commentId, String text, ClassificationStatus initialStatus,
+                String initialReason, CommentRow firstComment) {
+            this.commentId = commentId;
+            this.text = text;
+            this.initialStatus = initialStatus;
+            this.status = initialStatus;
+            this.initialReason = initialReason;
+            this.firstComment = firstComment;
+            this.latestComment = firstComment;
+        }
+    }
+
+    public int maxRetakes() {
+        return maxRetakes;
+    }
+
+    public ClassificationStatus finalReviewStatus() {
+        return finalReviewStatus;
+    }
 
     public record Result(Map<Long, CommentRow> finalComments, Map<Long, ClassificationStatus> finalStatuses,
             Map<Long, String> finalReasons, int attempted,

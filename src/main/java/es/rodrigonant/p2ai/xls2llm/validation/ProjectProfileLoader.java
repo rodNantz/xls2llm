@@ -54,7 +54,8 @@ public class ProjectProfileLoader {
         return new ProjectProfile(
                 source.projectId(), source.version(), source.model(), source.title(), source.description(),
                 source.source(), resolveReferences(source.instructions(), profileResource), source.variables(),
-                source.notApplicableAliases(), source.notApplicableOutput(), source.hardRules(), sections);
+                source.notApplicableAliases(), source.notApplicableOutput(), source.hardRules(), sections,
+                source.retakePolicy());
     }
 
     private String resolveReferences(String text, Resource profileResource) {

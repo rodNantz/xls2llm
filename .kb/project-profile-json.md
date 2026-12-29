@@ -67,7 +67,11 @@ Recomenda-se criar um novo arquivo para cada versão metodológica, em vez de su
       "requireVariable": "V1.1",
       "requiredSemantic": "CLASSIFIED"
     }
-  ]
+  ],
+  "retakePolicy": {
+    "maxRetakes": 1,
+    "finalUnresolvedReviewStatus": "INVALID"
+  }
 }
 ```
 
@@ -86,6 +90,7 @@ Os nomes dos campos e os valores de `evaluationType` e `requiredSemantic` difere
 | `notApplicableAliases` | lista de textos | Sim | Representação numérica que significa o estado semântico `NOT_APPLICABLE`: `9`. |
 | `notApplicableOutput` | objeto texto → texto | Sim | Representação que será escrita na planilha de saída para cada variável. A chave é o `name` da variável. |
 | `dependencies` | lista de dependências | Sim | Regras condicionais entre variáveis, verificadas pelo validador local. Use `[]` quando não houver dependências. |
+| `retakePolicy` | objeto | Não | Número de retakes e status binário aplicado se a revisão continuar sem resolução após o último. Ausente: uma tentativa e status final `INVALID`. |
 
 ### Variáveis
 
@@ -185,9 +190,24 @@ Por comentário, o validador local verifica:
 4. domínio de códigos configurado e permissão do estado não aplicável;
 5. dependências declaradas;
 6. justificativa não vazia e lista `triggerSpans` presente;
-7. sinalização de ambiguidade, que requer revisão humana.
+7. sinalização de ambiguidade, que gera motivo de revisão; após os retakes, o status binário final segue `retakePolicy`.
 
 Resultado fora do domínio ou com regra inconsistente não é corrigido silenciosamente: é preservado e destacado para revisão. Se faltar um `commentId` no retorno do LLM, as células de classificação da linha ficam vazias e vermelhas, com `MISSING_LLM_RESULT` na coluna de status. Essa reconciliação é baseada nos IDs da chamada, não em ordem de resposta.
+
+## Retentativas e resultado de revisão final
+
+A política de retentativas do fluxo web pode ser definida no próprio perfil:
+
+```json
+"retakePolicy": {
+  "maxRetakes": 1,
+  "finalUnresolvedReviewStatus": "INVALID"
+}
+```
+
+`maxRetakes` conta tentativas adicionais após a classificação inicial e deve ser pelo menos `1`. Cada retentativa recebe o histórico por comentário — respostas anteriores e achados do validador — e a chamada final é marcada explicitamente como retake final. Esse contexto orienta a revisão; não substitui as regras do perfil nem o validador local.
+
+`finalUnresolvedReviewStatus` aceita somente `VALID` ou `INVALID`. Se, depois da última tentativa, a revisão continuar sem resolução, esse valor define o status binário gravado na planilha. O padrão `INVALID` é conservador; configure `VALID` somente se as regras de decisão do projeto permitirem aceitar casos ainda ambíguos. O motivo da revisão não resolvida permanece registrado para diagnóstico. O status `REVIEW` é intermediário e não permanece no resultado final desse fluxo. Essa política aplica-se à segunda passada da interface web; a CLI ainda não executa esse classificador de retakes.
 
 ## Recomendações ao editar
 

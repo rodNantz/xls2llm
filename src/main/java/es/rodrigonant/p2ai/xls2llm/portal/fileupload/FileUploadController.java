@@ -349,6 +349,8 @@ public class FileUploadController {
                 : String.format(java.util.Locale.ROOT, "%.2f seconds",
                         promptDurationNanos / (double) promptCount / 1_000_000_000.0));
         executionMetadata.put("Second-pass items", String.valueOf(secondPassItems));
+        executionMetadata.put("Second-pass max retakes", String.valueOf(secondPassClassifier.maxRetakes()));
+        executionMetadata.put("Final unresolved review status", secondPassClassifier.finalReviewStatus().name());
         executionMetadata.put("Second-pass N corrected", String.valueOf(secondPassCorrectedN));
         executionMetadata.put("Second-pass R resolved by agreement", String.valueOf(secondPassResolvedR));
         executionMetadata.put("Unexpected LLM result IDs", String.valueOf(unexpectedResultIds));
