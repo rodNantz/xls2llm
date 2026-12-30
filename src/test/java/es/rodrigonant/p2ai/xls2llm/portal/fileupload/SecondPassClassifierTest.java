@@ -48,7 +48,7 @@ class SecondPassClassifierTest {
         }
         profileLoader = new ProjectProfileLoader(profile);
         llmService = mock(LLMService.class);
-        secondPassClassifier = classifier(1, ClassificationStatus.INVALID);
+        secondPassClassifier = classifier(1);
     }
 
     @Test
@@ -155,7 +155,7 @@ class SecondPassClassifierTest {
         assertEquals(original, result.finalComments().get(14L));
         assertTrue(result.finalReasons().get(14L).contains("HTTP 429"));
         assertTrue(result.finalReasons().get(14L).contains("Request failed"));
-        assertTrue(result.finalReasons().get(14L).contains("terminal policy applied: INVALID"));
+        assertTrue(result.finalReasons().get(14L).contains("Final retake could not be validated"));
         assertEquals(1, result.attempted());
     }
 
@@ -167,7 +167,7 @@ class SecondPassClassifierTest {
         CommentRow corrected = comment(18L, "0", "2", "9", "1", "3", "0");
         when(llmService.promptCategorization(any(Question.class), anyList()))
                 .thenReturn(List.of(response(stillInvalid)), List.of(response(corrected)));
-        secondPassClassifier = classifier(2, ClassificationStatus.INVALID);
+        secondPassClassifier = classifier(2);
 
         SecondPassClassifier.Result result = secondPassClassifier.run(question, Map.of(18L, first),
                 Map.of(18L, ClassificationStatus.INVALID), Map.of(18L, "V1.1: Required variable is missing"));
@@ -177,17 +177,18 @@ class SecondPassClassifierTest {
         ArgumentCaptor<Question> captured = ArgumentCaptor.forClass(Question.class);
         verify(llmService, org.mockito.Mockito.times(2)).promptCategorization(captured.capture(), anyList());
         String finalPrompt = captured.getAllValues().get(1).toString(false);
+        String finalSystemPrompt = captured.getAllValues().get(1).getRowZeroSystemQuestionsString();
         assertTrue(finalPrompt.contains("Attempt 0 status=INVALID"));
         assertTrue(finalPrompt.contains("Attempt 1 status=INVALID"));
         assertTrue(finalPrompt.contains("Required variable is missing"));
         assertTrue(finalPrompt.contains("\"retakeAttempt\": 2"));
         assertTrue(finalPrompt.contains("\"maxRetakes\": 2"));
         assertTrue(finalPrompt.contains("\"finalRetake\": true"));
-        assertTrue(finalPrompt.contains("THIS IS THE FINAL RETAKE"));
+        assertTrue(finalSystemPrompt.contains("will mark the final result INVALID if it does not pass validation"));
     }
 
     @Test
-    void appliesBinaryTerminalPolicyWhenTheFinalRetakeRemainsAmbiguous() {
+    void marksFinalRetakeInvalidWhenValidationStillRequiresReview() {
         Question question = question(19L, "A comment whose meaning remains uncertain");
         CommentRow first = comment(19L, "0", "2", "9", "1", "3", "0");
         first.setAmbiguous(true);
@@ -202,35 +203,33 @@ class SecondPassClassifierTest {
                 Map.of(19L, ClassificationStatus.REVIEW), Map.of(19L, "Review: Possible irony"));
 
         assertEquals(ClassificationStatus.INVALID, result.finalStatuses().get(19L));
-        assertTrue(result.finalReasons().get(19L).contains("Final review after 1 retake(s) remained unresolved"));
-        assertTrue(result.finalReasons().get(19L).contains("terminal policy applied: INVALID"));
+        assertTrue(result.finalReasons().get(19L).contains("failed validation because review is still required"));
     }
 
     @Test
-    void canAcceptAnUnresolvedReviewWhenTheProfilePolicyExplicitlyAllowsIt() {
-        Question question = question(20L, "A comment with unresolved ambiguity");
+    void usesFinalRetakeClassificationWhenItPassesValidationDespiteDisagreement() {
+        Question question = question(20L, "A comment whose final valid classification differs");
         CommentRow first = comment(20L, "0", "2", "9", "1", "3", "0");
-        first.setAmbiguous(true);
-        CommentRow finalAnswer = comment(20L, "0", "2", "9", "1", "3", "0");
-        finalAnswer.setAmbiguous(true);
+        CommentRow finalAnswer = comment(20L, "0", "2", "9", "1", "3", "2");
         when(llmService.promptCategorization(any(Question.class), anyList()))
                 .thenReturn(List.of(response(finalAnswer)));
-        secondPassClassifier = classifier(1, ClassificationStatus.VALID);
+        secondPassClassifier = classifier(1);
 
         SecondPassClassifier.Result result = secondPassClassifier.run(question, Map.of(20L, first),
                 Map.of(20L, ClassificationStatus.REVIEW), Map.of(20L, "Review: ambiguity"));
 
         assertEquals(ClassificationStatus.VALID, result.finalStatuses().get(20L));
-        assertTrue(result.finalReasons().get(20L).contains("terminal policy applied: VALID"));
+        assertEquals("2", code(result.finalComments().get(20L), CategoryType.V3ALT));
+        assertTrue(result.finalReasons().get(20L).contains("final retake classification used despite disagreement"));
     }
 
-    private SecondPassClassifier classifier(int maxRetakes, ClassificationStatus finalReviewStatus) {
+    private SecondPassClassifier classifier(int maxRetakes) {
         ProjectProfile source = profileLoader.getProfile();
         ProjectProfile configured = new ProjectProfile(source.projectId(), source.version(), source.model(),
                 source.title(), source.description(), source.source(), source.instructions(), source.variables(),
                 source.notApplicableAliases(), source.notApplicableOutput(), source.hardRules(),
                 source.instructionSections(),
-                new ProjectProfile.RetakePolicy(maxRetakes, finalReviewStatus));
+                new ProjectProfile.RetakePolicy(maxRetakes));
         ProjectProfileLoader configuredLoader = new ProjectProfileLoader(configured);
         return new SecondPassClassifier(llmService, new ClassificationValidator(configuredLoader),
                 new ClassificationResponseReconciler(), configuredLoader, 10, 4);

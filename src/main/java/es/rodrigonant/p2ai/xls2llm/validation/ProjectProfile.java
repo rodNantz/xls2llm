@@ -5,9 +5,9 @@ import java.util.List;
 import java.util.Map;
 
 import com.fasterxml.jackson.annotation.JsonAlias;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 
 import es.rodrigonant.p2ai.xls2llm.model.classification.CategoryType;
-import es.rodrigonant.p2ai.xls2llm.model.classification.ClassificationStatus;
 
 public record ProjectProfile(
         String projectId,
@@ -35,24 +35,18 @@ public record ProjectProfile(
         return retakePolicy == null ? RetakePolicy.DEFAULT : retakePolicy.withDefaults();
     }
 
-    public record RetakePolicy(Integer maxRetakes, ClassificationStatus finalUnresolvedReviewStatus) {
-        private static final RetakePolicy DEFAULT = new RetakePolicy(1, ClassificationStatus.INVALID);
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record RetakePolicy(Integer maxRetakes) {
+        private static final RetakePolicy DEFAULT = new RetakePolicy(1);
 
         public RetakePolicy {
             if (maxRetakes != null && maxRetakes < 1) {
                 throw new IllegalArgumentException("maxRetakes must be at least one");
             }
-            if (finalUnresolvedReviewStatus != null
-                    && finalUnresolvedReviewStatus != ClassificationStatus.VALID
-                    && finalUnresolvedReviewStatus != ClassificationStatus.INVALID) {
-                throw new IllegalArgumentException("Final unresolved review status must be VALID or INVALID");
-            }
         }
 
         private RetakePolicy withDefaults() {
-            return new RetakePolicy(maxRetakes == null ? DEFAULT.maxRetakes : maxRetakes,
-                    finalUnresolvedReviewStatus == null
-                            ? DEFAULT.finalUnresolvedReviewStatus : finalUnresolvedReviewStatus);
+            return new RetakePolicy(maxRetakes == null ? DEFAULT.maxRetakes : maxRetakes);
         }
     }
 

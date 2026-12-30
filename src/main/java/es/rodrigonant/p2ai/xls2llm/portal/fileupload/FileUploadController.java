@@ -350,7 +350,8 @@ public class FileUploadController {
                         promptDurationNanos / (double) promptCount / 1_000_000_000.0));
         executionMetadata.put("Second-pass items", String.valueOf(secondPassItems));
         executionMetadata.put("Second-pass max retakes", String.valueOf(secondPassClassifier.maxRetakes()));
-        executionMetadata.put("Final unresolved review status", secondPassClassifier.finalReviewStatus().name());
+        executionMetadata.put("Final retake status rule",
+                "VALID only when the final retake passes validation; otherwise INVALID");
         executionMetadata.put("Second-pass N corrected", String.valueOf(secondPassCorrectedN));
         executionMetadata.put("Second-pass R resolved by agreement", String.valueOf(secondPassResolvedR));
         executionMetadata.put("Unexpected LLM result IDs", String.valueOf(unexpectedResultIds));
